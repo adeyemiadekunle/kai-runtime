@@ -25,6 +25,7 @@ Changes on the Kai runtime fork (adeyemiadekunle/kai-runtime) since the fx 0.0.1
 
 ### Security
 
+- A `subagent` message that would start a new subagent named after one of the user's or the repository's agent profiles, without naming that profile, is refused with `profile_named`, and a sentence telling the model to send it again with the profile or use another name. Before, it started in `main`, with every tool its parent has, under the name of a narrower agent: a host that gives its agents profiles such as `explorer` (read-only) got a helper with edits and the shell. fx's built-in profiles, names no profile has, and messages to a subagent already started are unchanged.
 - `project_config` (profile-only, on by default) and `FX_PROJECT_CONFIG` let a host stop fx taking configuration from the repository it works in: its `.fx.json` settings, `.fx/agents` profiles, skill folders, `.mcp.json` servers, and project instructions such as `AGENTS.md`, subfolder ones included. A repository can't turn it back on. Its files stay readable through the agent's tools as data. Dotrix's coding sandbox sets it, since a probe showed a repository's `AGENTS.md` and skills reaching the model there.
 
 ### Packaging

@@ -47,6 +47,10 @@ pub const Refusal = union(enum) {
     // A message the named subagent cannot take now.
     child_busy,
     override_after_create,
+    /// A new subagent named after a user or repository profile, without that
+    /// profile: it would run in main, with every tool its parent has, under the
+    /// name of a narrower agent.
+    profile_named,
     child_closing,
     child_unavailable: Unavailable,
     child_not_persistent,
@@ -88,6 +92,7 @@ pub const Refusal = union(enum) {
             .wait_unavailable => try writer.writeAll("wait is not available here. A subagent's report arrives on its own when its work ends, so keep working or end your turn."),
             .child_busy => try writer.writeAll("The subagent is busy, and instructions can only be set while it is idle. Send the message again without instructions, or wait for its report and then send it with them."),
             .override_after_create => try writer.writeAll("model, effort and profile are fixed when a subagent is created, so this one keeps its own: send the message again without them. To change them, close it and start a new one, which loses its conversation."),
+            .profile_named => try writer.writeAll("A profile has this name, so start it as that profile: send the message again with profile set to the same name. For a subagent of your own, use another name."),
             .child_closing => try writer.writeAll("The subagent is being closed and takes no message. Once it is gone, a message to its name starts a new one, or use another name."),
             .child_unavailable => |unavailable| switch (unavailable) {
                 .not_open => |named| try writeNotOpen(writer, named.agent, named.open),
@@ -274,6 +279,7 @@ const samples = [_]Refusal{
     .wait_unavailable,
     .child_busy,
     .override_after_create,
+    .profile_named,
     .child_closing,
     .{ .child_unavailable = .{ .not_open = .{ .agent = "ghost", .open = &.{ "reviewer", "fixer" } } } },
     .{ .child_unavailable = .{ .not_open = .{ .agent = "ghost", .open = &.{} } } },
