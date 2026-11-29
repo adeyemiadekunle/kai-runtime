@@ -3042,6 +3042,25 @@ pub const Runtime = struct {
     /// session's workspace root (`cache_roots`, the profile cache's), as
     /// `fx --profile` does in the directory it runs in. The result and any
     /// message belong to `arena`.
+    /// Whether a user or repository profile has this name. fx's own built-in
+    /// profiles do not count: a subagent named after one without it runs as
+    /// main already would. A profile that fails to load still counts, so the
+    /// name cannot slip past a broken profile file (R4.2).
+    fn namesProfile(alloc: Allocator, cache_roots: authority.ProfileCache.LoadRoots, name: []const u8) !bool {
+        if (!profiles.validName(name)) return false;
+        var arena_state = std.heap.ArenaAllocator.init(alloc);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const roots = try profiles.Roots.init(arena, cache_roots.home, cache_roots.workspace_root);
+        var failure: ?[]const u8 = null;
+        const profile = profiles.load(arena, roots, name, &failure) catch |err| return switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            error.ProfileNotFound => false,
+            error.InvalidProfile, error.ReadFailed => true,
+        };
+        return profile.source != .builtin;
+    }
+
     fn loadChildProfile(arena: Allocator, cache_roots: authority.ProfileCache.LoadRoots, name: []const u8) !ChildProfile {
         const roots = try profiles.Roots.init(arena, cache_roots.home, cache_roots.workspace_root);
         var failure: ?[]const u8 = null;
@@ -3386,6 +3405,12 @@ pub const Runtime = struct {
                     try self.managed.state_store.save(alloc, registry);
                     return ready;
                 }
+                if (request.override().profile == null) if (self.profile_cache) |cache| {
+                    if (try namesProfile(alloc, cache.roots, message.agent)) {
+                        debug_trace.logf("subagent", "create refused agent={s}: a profile has this name and none was named", .{message.agent});
+                        return managedAdmissionRejected(alloc, null, .profile_named);
+                    }
+                };
                 const child_id = try session_store.generateSessionId(alloc);
                 defer alloc.free(child_id);
                 registry.appendPersistent(
@@ -6971,6 +6996,46 @@ test "a subagent's profile loads from its session's workspace, not the directory
     // A child saved with only its profile's name loads it from the same place.
     const reloaded = try runtime.profile_cache.?.get("name-only-child", "session-reviewer", null);
     try std.testing.expectEqualStrings("read_file", reloaded.tools.?[0]);
+}
+
+test "a new subagent named after a profile starts only as that profile" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var parent: child_state.TestParent = undefined;
+    try parent.init(alloc);
+    defer parent.deinit();
+    const io = io_mod.getIo();
+    try parent.tmp.dir.createDirPath(io, ".fx/agents/explorer");
+    var settings = try parent.tmp.dir.createFile(io, ".fx/agents/explorer/profile.json", .{});
+    defer settings.close(io);
+    try settings.writeStreamingAll(io, "{\"description\": \"Reads the code\", \"tools\": [\"read_file\"]}");
+    var fixture = MailboxFixture{};
+    defer fixture.deinit();
+    const runtime = try mailboxRuntime(alloc, &fixture, &parent);
+    defer runtime.deinit();
+
+    // Without the profile it would run in main, with every tool its parent has.
+    const unnamed = try callTool(runtime, arena, .{ .message = .{ .agent = "explorer", .message = "look" } }, "call-1", null);
+    try std.testing.expect(std.mem.find(u8, unnamed, "\"error_code\":\"profile_named\"") != null);
+    var before = try parent.stateStore().load(alloc);
+    defer before.deinit(alloc);
+    try std.testing.expect(before.findPersistent("explorer") == null);
+
+    // With it, it starts; its next message needs no profile.
+    const named = try callTool(runtime, arena, .{ .message = .{ .agent = "explorer", .message = "look", .profile = "explorer" } }, "call-2", null);
+    try std.testing.expect(std.mem.find(u8, named, "error_code") == null);
+    try waitUntilQuiet(runtime);
+    const again = try callTool(runtime, arena, .{ .message = .{ .agent = "explorer", .message = "and this" } }, "call-3", null);
+    try std.testing.expect(std.mem.find(u8, again, "profile_named") == null);
+
+    // A name no user or repository profile has, or a built-in profile's, starts in main as before.
+    const own = try callTool(runtime, arena, .{ .message = .{ .agent = "scout", .message = "look" } }, "call-4", null);
+    try std.testing.expect(std.mem.find(u8, own, "profile_named") == null);
+    const builtin = try callTool(runtime, arena, .{ .message = .{ .agent = "agent", .message = "look" } }, "call-5", null);
+    try std.testing.expect(std.mem.find(u8, builtin, "profile_named") == null);
+    try waitUntilQuiet(runtime);
 }
 
 test "a new subagent saves what its profile set, unless that would not fit in a spawn line" {
