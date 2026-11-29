@@ -1,4 +1,5 @@
 const std = @import("std");
+const trust_roots = @import("../shared/trust_roots.zig");
 const builtin = @import("builtin");
 const io_mod = @import("../shared/io.zig");
 const testing_listener = @import("../shared/testing_listener.zig");
@@ -80,6 +81,7 @@ pub fn fetchTarget(alloc: Allocator, channel: Channel, base_url: []const u8, con
         .dev => blk: {
             var client: std.http.Client = .{ .allocator = alloc, .io = io_mod.getIo() };
             defer client.deinit();
+            trust_roots.prime(&client);
             const url = try alloc.print("{s}/dev.json", .{base_url});
             defer alloc.free(url);
             const manifest = try fetchTextBounded(
@@ -98,6 +100,7 @@ pub fn fetchTarget(alloc: Allocator, channel: Channel, base_url: []const u8, con
 fn fetchLatestVersion(alloc: Allocator, base_url: []const u8, control: TransferControl) ![]u8 {
     var client: std.http.Client = .{ .allocator = alloc, .io = io_mod.getIo() };
     defer client.deinit();
+    trust_roots.prime(&client);
     const url = try alloc.print("{s}/latest.txt", .{base_url});
     defer alloc.free(url);
 

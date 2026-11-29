@@ -1,4 +1,5 @@
 const std = @import("std");
+const trust_roots = @import("../core/shared/trust_roots.zig");
 const testing_allocator = @import("../core/shared/testing_allocator.zig");
 const testing_listener = @import("../core/shared/testing_listener.zig");
 const builtin = @import("builtin");
@@ -450,6 +451,7 @@ const UsageGetOperation = struct {
 pub fn fetchGatewayGetResult(alloc: std.mem.Allocator, api_key: ?[]const u8, path: []const u8) !GetResult {
     var client: std.http.Client = .{ .allocator = alloc, .io = io_mod.getIo() };
     defer client.deinit();
+    trust_roots.prime(&client);
     return fetchGatewayGet(alloc, api_key, path, &client);
 }
 
@@ -841,6 +843,7 @@ pub fn postGatewayCompletion(
         debug_trace.logf("stream", "open attempt={d}/{d} url={s} payload_bytes={d}", .{ attempt + 1, retry_count, request_url, payload.len });
         var client: std.http.Client = .{ .allocator = alloc, .io = io_mod.getIo() };
         defer client.deinit();
+        trust_roots.prime(&client);
 
         const auth_header = try alloc.print("Bearer {s}", .{api_key});
         defer secret.zeroAndFree(alloc, auth_header);
@@ -1623,6 +1626,7 @@ var own_client_open_jobs: std.atomic.Value(u32) = .init(0);
 fn createOwnClient() !*std.http.Client {
     const client = try own_client_gpa.create(std.http.Client);
     client.* = .{ .allocator = own_client_gpa, .io = io_mod.getIo() };
+    trust_roots.prime(client);
     return client;
 }
 
