@@ -7018,6 +7018,7 @@ test "a new subagent named after a profile starts only as that profile" {
 
     // Without the profile it would run in main, with every tool its parent has.
     const unnamed = try callTool(runtime, arena, .{ .message = .{ .agent = "explorer", .message = "look" } }, "call-1", null);
+    try std.testing.expectStringStartsWith(unnamed, "{\"ok\":false");
     try std.testing.expect(std.mem.find(u8, unnamed, "\"error_code\":\"profile_named\"") != null);
     var before = try parent.stateStore().load(alloc);
     defer before.deinit(alloc);
@@ -7025,7 +7026,7 @@ test "a new subagent named after a profile starts only as that profile" {
 
     // With it, it starts; its next message needs no profile.
     const named = try callTool(runtime, arena, .{ .message = .{ .agent = "explorer", .message = "look", .profile = "explorer" } }, "call-2", null);
-    try std.testing.expect(std.mem.find(u8, named, "error_code") == null);
+    try std.testing.expectStringStartsWith(named, "{\"ok\":true");
     try waitUntilQuiet(runtime);
     const again = try callTool(runtime, arena, .{ .message = .{ .agent = "explorer", .message = "and this" } }, "call-3", null);
     try std.testing.expect(std.mem.find(u8, again, "profile_named") == null);

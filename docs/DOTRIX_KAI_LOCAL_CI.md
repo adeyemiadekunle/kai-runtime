@@ -181,3 +181,15 @@ Published from `f3450193` by `publish-private-libfx.yml` (run 45910918125), afte
 | Dotrix `fx_host` on Windows | `npm ci` installed `0.0.18-kai.2`. `handoff.test.mjs` passed through the WebAssembly fallback. |
 
 Outstanding: the arm64 and macOS packages were not run outside GitHub's runners.
+
+## kai-runtime `claude/subagent-profile-named`
+
+Refuses a `subagent` message that would start a new subagent named after a user or repository profile without naming that profile (`profile_named`). The checks below ran in a Linux x86_64 container as root, with Zig 0.17.1 and Node 22.
+
+| Check | Result |
+| --- | --- |
+| `zig fmt --check src/core/subagent/` | Passed |
+| `zig build test` in Debug | 13078 of 13136 passed, 43 skipped, and 15 failed, none in code the change touches. The new test, "a new subagent named after a profile starts only as that profile", passed. Eleven failing tests expect a read-only file or folder to refuse writes, or a process group to be signalled, which a root container doesn't give: `api_tests` (D29, D39, D49), `storage`, `web_fetch_artifacts`, `change_tracker` (two undo tests, with their leaks), `command_runner`, `doctor_probes` and `mcp.io.process` (two). |
+| Built `zig-out/bin/fx` over ACP, full-access, against a scripted model, with an `explorer` profile in `~/.fx/agents` | A message to `explorer` without its profile: refused with `profile_named`, no child request reached the model. With `profile: "explorer"`: ran, with its profile's tools. A name no profile has (`scout`): ran as before. Clean stderr each time. |
+
+Outstanding: hosted CI (ReleaseSafe, macOS arm64) for this branch, and a run as a non-root user for the tests listed above.
