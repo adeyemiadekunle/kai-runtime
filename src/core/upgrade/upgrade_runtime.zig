@@ -1,4 +1,5 @@
 const std = @import("std");
+const trust_roots = @import("../shared/trust_roots.zig");
 const io_mod = @import("../shared/io.zig");
 const output_contracts = @import("../output/output_contracts.zig");
 const helpers = @import("upgrade_helpers.zig");
@@ -213,6 +214,8 @@ fn upgradeWorkerInner(
 
     var client: std.http.Client = .{ .allocator = alloc, .io = io_mod.getIo() };
     defer client.deinit();
+
+    trust_roots.prime(&client);
 
     helpers.downloadFileStreamingWithProgress(&client, archive_url, archive_path, .{
         .ctx = progress,

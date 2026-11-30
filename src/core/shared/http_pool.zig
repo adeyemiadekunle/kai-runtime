@@ -3,6 +3,7 @@ const builtin = @import("builtin");
 const debug_trace = @import("debug_trace.zig");
 const io_mod = @import("io.zig");
 const local_address = @import("local_address.zig");
+const trust_roots = @import("trust_roots.zig");
 
 /// Long-lived HTTP client wrapper that keeps std's ConnectionPool alive
 /// across requests to one product origin. std already implements acquire,
@@ -157,7 +158,7 @@ pub const HttpPool = struct {
         var bundle: std.crypto.Certificate.Bundle = .empty;
         defer bundle.deinit(client.allocator);
         const now = std.Io.Clock.real.now(io);
-        bundle.rescan(client.allocator, io, now) catch return error.CertificateBundleLoadFailure;
+        trust_roots.load(&bundle, client.allocator, io, now) catch return error.CertificateBundleLoadFailure;
         try client.ca_bundle_lock.lock(io);
         defer client.ca_bundle_lock.unlock(io);
         if (client.now != null) return; // a concurrent request loaded it first
@@ -204,6 +205,8 @@ pub const HttpPool = struct {
         uri: std.Uri,
         options: std.http.Client.RequestOptions,
     ) std.http.Client.RequestError!PooledRequest {
+        // std's request preamble would load the system store alone.
+        if (uri.scheme.len == 5 and std.ascii.eqlIgnoreCase(uri.scheme, "https")) self.ensureTlsReady() catch {};
         self.refreshTlsClock();
         const io = self.client.io;
         self.setup_lock.lockSharedUncancelable(io);

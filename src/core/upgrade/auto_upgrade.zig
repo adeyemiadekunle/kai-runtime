@@ -1,4 +1,5 @@
 const std = @import("std");
+const trust_roots = @import("../shared/trust_roots.zig");
 const io_mod = @import("../shared/io.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const helpers = @import("upgrade_helpers.zig");
@@ -284,6 +285,7 @@ pub const AutoUpgrade = struct {
     ) InstallError!void {
         var client: std.http.Client = .{ .allocator = alloc, .io = io_mod.getIo() };
         defer client.deinit();
+        trust_roots.prime(&client);
 
         const tmp_base: []const u8 = io_mod.getenv("TMPDIR") orelse "/tmp";
         sweepStaleDownloadDirs(tmp_base, io_mod.nanoTimestamp());
