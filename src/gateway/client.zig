@@ -1371,6 +1371,9 @@ const RequestOpenOperation = struct {
             self.reused = opened.reused;
             return opened.request;
         }
+        // Here, on the open job's thread, so a slow certificate store can't
+        // hold the caller past its deadline or cancel.
+        trust_roots.prime(self.client);
         return self.client.request(self.method, self.uri, self.options);
     }
 };
@@ -1626,7 +1629,6 @@ var own_client_open_jobs: std.atomic.Value(u32) = .init(0);
 fn createOwnClient() !*std.http.Client {
     const client = try own_client_gpa.create(std.http.Client);
     client.* = .{ .allocator = own_client_gpa, .io = io_mod.getIo() };
-    trust_roots.prime(client);
     return client;
 }
 
