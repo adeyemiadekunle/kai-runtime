@@ -193,3 +193,15 @@ Refuses a `subagent` message that would start a new subagent named after a user 
 | Built `zig-out/bin/fx` over ACP, full-access, against a scripted model, with an `explorer` profile in `~/.fx/agents` | A message to `explorer` without its profile: refused with `profile_named`, no child request reached the model. With `profile: "explorer"`: ran, with its profile's tools. A name no profile has (`scout`): ran as before. Clean stderr each time. |
 
 Outstanding: hosted CI (ReleaseSafe, macOS arm64) for this branch, and a run as a non-root user for the tests listed above.
+
+## kai-runtime `claude/subagent-waiting-row`
+
+Backports upstream `vercel-labs/fx#3123` (`f38d999e5`, cherry-picked unchanged): in the TUI, the "waiting on N subagents" row stays until the turn a subagent's message starts shows. The checks below ran in a Linux x86_64 container as root, with Zig 0.17.1.
+
+| Check | Result |
+| --- | --- |
+| `git cherry-pick -x f38d999e5` onto `main` (`5bea4d8`) | Applied with no conflicts |
+| `zig fmt --check src/ build.zig` and `git diff --check` | Passed |
+| `zig build test -Doptimize=ReleaseSafe` | 13080 of 13138 passed, 43 skipped, and 15 failed: the same root-container tests listed for `claude/subagent-profile-named` (read-only files and folders, process-group signals), none in code the change touches. The backported test, "main's waiting row holds its place until the turn a subagent's message starts shows", passed. |
+
+Outstanding: hosted CI (ReleaseSafe, macOS arm64). ACP and libfx are unchanged, so Dotrix needs no check.
