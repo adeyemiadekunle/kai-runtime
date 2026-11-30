@@ -193,3 +193,16 @@ Refuses a `subagent` message that would start a new subagent named after a user 
 | Built `zig-out/bin/fx` over ACP, full-access, against a scripted model, with an `explorer` profile in `~/.fx/agents` | A message to `explorer` without its profile: refused with `profile_named`, no child request reached the model. With `profile: "explorer"`: ran, with its profile's tools. A name no profile has (`scout`): ran as before. Clean stderr each time. |
 
 Outstanding: hosted CI (ReleaseSafe, macOS arm64) for this branch, and a run as a non-root user for the tests listed above.
+
+## kai-runtime `claude/ssl-cert-file`
+
+HTTPS trusts `SSL_CERT_FILE` and `SSL_CERT_DIR` besides the system store (`src/core/shared/trust_roots.zig`). The checks below ran in a Linux x86_64 container as root, with Zig 0.17.1.
+
+| Check | Result |
+| --- | --- |
+| `zig fmt --check src/ build.zig` and `git diff --check` | Passed |
+| `zig test -lc src/core/shared/trust_roots.zig` | The three new tests passed: `SSL_CERT_FILE` adds its authority; `SSL_CERT_DIR` adds each absolute directory's and skips relative and missing entries; a missing, relative or empty `SSL_CERT_FILE` keeps the system store. |
+| `zig build test -Doptimize=ReleaseSafe` | 13082 of 13140 passed, 43 skipped, and 15 failed: the same root-container tests listed for `claude/subagent-profile-named` (read-only files and folders, process-group signals), none in code the change touches. |
+| Built `fx` (`-Dkai-release=0.0.18-kai.2`, local only) in Dotrix's coding image, in an OpenShell 0.1.10 sandbox on Docker, on Anthropic `claude-haiku-5-5` | Dotrix's `test_live_kai_turn_in_a_sandbox_opens_a_pr[fx-anthropic]` passed: OpenShell terminated TLS with its per-sandbox CA, put the key on `POST /v1/messages`, and the turn opened the PR. The published `0.0.18-kai.2` failed the same test with "client TLS handshake failed" on every request. |
+
+Outstanding: hosted CI (ReleaseSafe, macOS arm64), a run as a non-root user, and macOS, where std reads the keychain and the variables still add to it.
