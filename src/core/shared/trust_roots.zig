@@ -33,6 +33,10 @@ pub fn loadFrom(
             else => debug_trace.logf("tls", "trust_roots SSL_CERT_FILE skipped err={s}", .{@errorName(err)}),
         };
     }
+    try addDirectories(bundle, gpa, io, now, cert_dirs);
+}
+
+pub fn addDirectories(bundle: *std.crypto.Certificate.Bundle, gpa: std.mem.Allocator, io: std.Io, now: std.Io.Timestamp, cert_dirs: ?[]const u8) error{OutOfMemory}!void {
     var dirs = std.mem.tokenizeScalar(u8, cert_dirs orelse "", ':');
     while (dirs.next()) |dir| {
         const path = io_mod.absolutePath(dir) orelse continue;
@@ -41,25 +45,6 @@ pub fn loadFrom(
             else => debug_trace.logf("tls", "trust_roots SSL_CERT_DIR entry skipped err={s}", .{@errorName(err)}),
         };
     }
-}
-
-/// Loads `client`'s authorities before its first HTTPS request, which std's
-/// request preamble would otherwise fill from the system store alone. Call
-/// once, right after creating the client and before sharing it. On a failure
-/// the client is left unloaded and std loads the system store as before.
-pub fn prime(client: *std.http.Client) void {
-    var bundle: std.crypto.Certificate.Bundle = .empty;
-    defer bundle.deinit(client.allocator);
-    const now = std.Io.Clock.real.now(client.io);
-    load(&bundle, client.allocator, client.io, now) catch |err| {
-        debug_trace.logf("tls", "trust_roots prime failed err={s}", .{@errorName(err)});
-        return;
-    };
-    client.ca_bundle_lock.lockUncancelable(client.io);
-    defer client.ca_bundle_lock.unlock(client.io);
-    if (client.now != null) return;
-    client.now = now;
-    std.mem.swap(std.crypto.Certificate.Bundle, &client.ca_bundle, &bundle);
 }
 
 fn nonEmpty(value: ?[]const u8) ?[]const u8 {
