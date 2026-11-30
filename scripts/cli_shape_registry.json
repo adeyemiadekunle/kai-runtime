@@ -458,6 +458,8 @@
     "PATH",
     "SHELL",
     "SSH_CONNECTION",
+    "SSL_CERT_DIR",
+    "SSL_CERT_FILE",
     "TERM",
     "TERM_PROGRAM",
     "TMPDIR",

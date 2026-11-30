@@ -92,7 +92,7 @@ fn testBundle(cert_file: ?[]const u8, cert_dirs: ?[]const u8) !std.crypto.Certif
 fn absolute(tmp: *std.testing.TmpDir, buffer: []u8, name: []const u8) ![]const u8 {
     var dir_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const len = try tmp.dir.realPath(std.testing.io, &dir_buffer);
-    return std.fmt.bufPrint(buffer, "{s}/{s}", .{ dir_buffer[0..len], name });
+    return std.mem.print(buffer, "{s}/{s}", .{ dir_buffer[0..len], name });
 }
 
 test "SSL_CERT_FILE adds its authority to the system store" {
@@ -118,7 +118,7 @@ test "SSL_CERT_DIR adds each listed directory's authorities" {
     var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const dir = try absolute(&tmp, &path_buffer, "certs");
     var list_buffer: [std.Io.Dir.max_path_bytes + 32]u8 = undefined;
-    const list = try std.fmt.bufPrint(&list_buffer, "relative/ignored:{s}:/no/such/dir", .{dir});
+    const list = try std.mem.print(&list_buffer, "relative/ignored:{s}:/no/such/dir", .{dir});
 
     var system = try testBundle(null, null);
     defer system.deinit(std.testing.allocator);
