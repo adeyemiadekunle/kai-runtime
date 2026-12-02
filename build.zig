@@ -55,7 +55,7 @@ pub fn build(b: *std.Build) void {
         "Kai runtime release that fx --version reports, such as 0.0.18-kai.1",
     ) orelse "";
     if (!isKaiRelease(app_version, kai_release)) {
-        std.debug.panic("-Dkai-release must be empty or {s}-kai.<n>, not {s}", .{ app_version, kai_release });
+        std.debug.panic("-Dkai-release must be empty, {s}-kai.<n>, or {s}-kai.<n>-dev.<suffix>, not {s}", .{ app_version, app_version, kai_release });
     }
 
     const build_options = b.addOptions();
@@ -582,14 +582,31 @@ fn sessionManagerModule(
 fn isKaiRelease(app_version: []const u8, release: []const u8) bool {
     if (release.len == 0) return true;
     // `update_target.max_version_bytes`, the longest version fx --version prints.
-    if (release.len > 32) return false;
+    if (release.len > 48) return false;
     if (!std.mem.startsWith(u8, release, app_version)) return false;
     const rest = release[app_version.len..];
     const marker = "-kai.";
     if (!std.mem.startsWith(u8, rest, marker)) return false;
-    const number = rest[marker.len..];
-    if (number.len == 0) return false;
-    for (number) |c| if (!std.ascii.isDigit(c)) return false;
+    const after_kai = rest[marker.len..];
+    var num_len: usize = 0;
+    while (num_len < after_kai.len and std.ascii.isDigit(after_kai[num_len])) : (num_len += 1) {}
+    if (num_len == 0) return false;
+    const tail = after_kai[num_len..];
+    if (tail.len == 0) return true;
+    const dev_marker = "-dev.";
+    if (!std.mem.startsWith(u8, tail, dev_marker)) return false;
+    const dev_suffix = tail[dev_marker.len..];
+    if (dev_suffix.len == 0) return false;
+    var parts = std.mem.splitScalar(u8, dev_suffix, '.');
+    while (parts.next()) |part| {
+        if (part.len == 0) return false;
+        var all_digits = true;
+        for (part) |c| {
+            if (!(std.ascii.isAlphanumeric(c) or c == '-')) return false;
+            if (!std.ascii.isDigit(c)) all_digits = false;
+        }
+        if (all_digits and part.len > 1 and part[0] == '0') return false;
+    }
     return true;
 }
 
