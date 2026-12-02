@@ -4,7 +4,7 @@ const text_utils = @import("../shared/text_utils.zig");
 const Allocator = std.mem.Allocator;
 
 pub const max_manifest_bytes: usize = 4096;
-pub const max_version_bytes: usize = 32;
+pub const max_version_bytes: usize = 48;
 pub const max_revision_bytes: usize = 64;
 pub const display_revision_bytes: usize = 7;
 const min_revision_bytes: usize = display_revision_bytes;
@@ -35,12 +35,12 @@ pub const CurrentBuild = struct {
     release: []const u8 = "",
 
     pub fn writeVersionLabel(self: CurrentBuild, out: []u8) ![]const u8 {
-        const shown = if (self.release.len > 0) self.release else self.version;
-        if (self.channel != .dev) return std.mem.print(out, "{s}", .{shown});
+        if (self.release.len > 0) return std.mem.print(out, "{s}", .{self.release});
+        if (self.channel != .dev) return std.mem.print(out, "{s}", .{self.version});
         if (displayRevision(self.revision)) |rev| {
-            return std.mem.print(out, "{s}-{s} (dev)", .{ shown, rev });
+            return std.mem.print(out, "{s}-{s} (dev)", .{ self.version, rev });
         }
-        return std.mem.print(out, "{s} (dev)", .{shown});
+        return std.mem.print(out, "{s} (dev)", .{self.version});
     }
 };
 
