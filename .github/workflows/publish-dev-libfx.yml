@@ -51,11 +51,19 @@ jobs:
           SHA=$(git rev-parse HEAD)
           SHORT_SHA="${SHA:0:7}"
           STAMP=$(date -u +%Y%m%d)
-          VERSION="${INPUT_VERSION:-${BASE_VERSION}-kai.0-dev.${STAMP}.${SHORT_SHA}}"
-          if ! [[ "$VERSION" =~ ^${BASE_VERSION//./\\.}-kai\.[0-9]+-dev\.[0-9A-Za-z.-]+$ ]]; then
+          VERSION="${INPUT_VERSION:-${BASE_VERSION}-kai.0-dev.${STAMP}.g${SHORT_SHA}}"
+          if ! [[ "$VERSION" =~ ^${BASE_VERSION//./\\.}-kai\.[0-9]+-dev\.([0-9A-Za-z-]+)(\.[0-9A-Za-z-]+)*$ ]]; then
             echo "::error::dev version must match ${BASE_VERSION}-kai.<n>-dev.<suffix>, got: ${VERSION}"
             exit 1
           fi
+          # Reject SemVer-invalid numeric prerelease identifiers with leading zeros (e.g. .0158091).
+          IFS='.' read -ra PRE_PARTS <<< "${VERSION#*-dev.}"
+          for part in "${PRE_PARTS[@]}"; do
+            if [[ "$part" =~ ^0[0-9]+$ ]]; then
+              echo "::error::SemVer prerelease numeric identifier cannot have leading zeros: ${part} in ${VERSION}"
+              exit 1
+            fi
+          done
           echo "sha=${SHA}" >> "$GITHUB_OUTPUT"
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
 
