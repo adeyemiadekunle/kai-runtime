@@ -25,9 +25,13 @@ registry=${LIBFX_REGISTRY:-https://npm.pkg.github.com}
 root=$(cd "$(dirname "$0")/.." && pwd)
 commit=${LIBFX_SOURCE_COMMIT:-$(git -C "$root" rev-parse HEAD)}
 
-if [[ ! "$LIBFX_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+-kai\.[0-9]+$ ]]; then
-  echo "LIBFX_VERSION must look like 0.0.17-kai.1: $LIBFX_VERSION" >&2
+if [[ ! "$LIBFX_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+-kai\.[0-9]+(-dev\.[0-9A-Za-z.-]+)?$ ]]; then
+  echo "LIBFX_VERSION must look like 0.0.17-kai.1 or 0.0.17-kai.1-dev.1: $LIBFX_VERSION" >&2
   exit 1
+fi
+dist_tag=${LIBFX_DIST_TAG:-latest}
+if [[ "$LIBFX_VERSION" == *-dev.* ]]; then
+  dist_tag=dev
 fi
 if [ -n "$(git -C "$root" status --porcelain --untracked-files=no)" ]; then
   echo "the checkout has uncommitted changes; package from a clean commit" >&2
@@ -136,7 +140,6 @@ for archive in "$out"/cli/*.tgz; do
     echo "$package@$LIBFX_VERSION is already published, unchanged"
     continue
   fi
-  # Every Kai version is a prerelease of the fx version it builds on, and the only line published, so it is latest.
-  npm publish "$archive" --tag latest --ignore-scripts --userconfig "$npmrc"
-  echo "published $package@$LIBFX_VERSION"
+  npm publish "$archive" --tag "$dist_tag" --ignore-scripts --userconfig "$npmrc"
+  echo "published $package@$LIBFX_VERSION (tag: $dist_tag)"
 done
