@@ -50,6 +50,7 @@ const agent_run_flags = @import("agent_run_flags.zig");
 const flag_placement = @import("flag_placement.zig");
 const model_capabilities = @import("../config/model_capabilities.zig");
 const model_provider = @import("../config/model_provider.zig");
+const served_model = @import("../config/served_model.zig");
 const token_pass = @import("../gateway/token_pass.zig");
 const token_pass_team = @import("../gateway/token_pass_team.zig");
 const token_pass_check = @import("../app/token_pass_check.zig");
@@ -224,6 +225,9 @@ const headless_interrupt = if (supports_headless_interrupt) struct {
                 // `OwnerStop`).
                 process_group.stopAll();
                 _ = std.c.raise(signal);
+                // A test's restored handler returns and the test binary goes
+                // on, so later tests must be able to start runs again.
+                if (std_builtin.is_test) process_group.resetStopForTest();
             }
             coordinator_active = false;
             self.installed = false;
@@ -435,6 +439,9 @@ pub const PromptRunResult = struct {
     /// Owned slug of the provider that served the last gateway request;
     /// empty when the provider did not report routing metadata.
     resolved_provider: []u8 = &.{},
+    /// Owned name of the model that answered in place of the requested one;
+    /// empty when the reply named the requested model or none.
+    served_model: []u8 = &.{},
     error_code: ?[]const u8 = null,
     auth_failure: ?auth_runtime.FailureSnapshot = null,
     recovery: ?types.RouteRecoveryStatus = null,
@@ -459,6 +466,7 @@ pub const PromptRunResult = struct {
         if (self.final_source.len > 0) alloc.free(self.final_source);
         if (self.model.len > 0) alloc.free(self.model);
         if (self.resolved_provider.len > 0) alloc.free(self.resolved_provider);
+        if (self.served_model.len > 0) alloc.free(self.served_model);
         if (self.session_id.len > 0) alloc.free(self.session_id);
         freeJsonNoticeTexts(alloc, self.notices);
         if (self.notices.len > 0) alloc.free(self.notices);
@@ -791,6 +799,9 @@ const AskContext = struct {
     /// Owned slug of the provider that served the latest gateway request this
     /// run, reported by the gateway's routing metadata.
     resolved_provider: ?[]u8 = null,
+    /// Owned name of the model that answered in place of the requested one,
+    /// from the latest model call that had one.
+    served_model: ?[]u8 = null,
     first_call_tool_choice: types.ToolChoice = .auto,
     permission_mode: PermissionMode = .ask,
     permission_rules: types.PermissionRuleSet = .{},
@@ -972,6 +983,7 @@ const AskContext = struct {
         }
         self.tool_call_records.deinit(self.alloc);
         if (self.resolved_provider) |provider| self.alloc.free(provider);
+        if (self.served_model) |model| self.alloc.free(model);
         self.loaded_skills.deinit(self.alloc);
     }
 
@@ -1132,7 +1144,7 @@ const AskContext = struct {
             }, self.workspace_root, .ask) catch |err| {
                 if (store.conversionProblem()) |problem| {
                     self.writeStderr("fx ask: the session can't be converted: ") catch {};
-                    self.writeLine(problem) catch {};
+                    self.writeSafeLine(problem);
                     // Said in full: the caller adds no second line for it.
                     if (err == error.InvalidSessionFormat) return error.SessionConversionRefused;
                 }
@@ -1159,6 +1171,7 @@ const AskContext = struct {
                 restored.permission_state orelse .{},
             );
             updateStaleShellHandles(self, restored.history);
+            try primeServedModelNotices(self, restored.history);
             if (restored.preferences) |preferences| {
                 self.v2_preferences = preferences;
                 restored.preferences = null;
@@ -1355,7 +1368,20 @@ const AskContext = struct {
     fn conversionNotice(context: ?*anyopaque, text: []const u8) void {
         const self: *AskContext = @ptrCast(@alignCast(context.?));
         self.writeStderr("fx ask: ") catch return;
-        self.writeLine(text) catch {};
+        self.writeSafeLine(text);
+    }
+
+    /// Writes a line that names files of a v1 session folder, which is
+    /// outside text, as terminal-safe text (R4.6). A failed write drops it:
+    /// stderr is the only place it could go.
+    fn writeSafeLine(self: *AskContext, text: []const u8) void {
+        const safe = text_utils.dupeTerminalSafeText(self.alloc, text) catch |err| {
+            debug_trace.logf("convert", "action=NoticeDropped err={s} bytes={d}", .{ @errorName(err), text.len });
+            return;
+        };
+        defer self.alloc.free(safe);
+        // A failed write to stderr has nowhere else to go.
+        self.writeLine(safe) catch {};
     }
 
     fn writeLine(self: *AskContext, text: []const u8) !void {
@@ -2113,11 +2139,11 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
                 cfg.provider_set.select(.gateway).credits orelse gateway_provider.unavailable_credits_provider,
                 .{ .credential = ctx.api_key, .credential_source = source, .tenant = ctx.gateway_team },
             );
-            token_pass_run.?.awaitAnswer(alloc, null);
             const nothing_chose_model = startup.model_source == .compiled_default and
                 options.model_override == null and
                 ctx.requested_resume == null and
                 ctx.session.agent.history.items.len == 0;
+            if (nothing_chose_model) token_pass_run.?.awaitAnswer(alloc, null);
             // Without an answer, the catalog's Token Pass marks can answer for
             // the team; the turn reuses the catalog this loads.
             if (nothing_chose_model and !token_pass_run.?.has_pass and !token_pass_run.?.answered) {
@@ -2379,7 +2405,9 @@ fn runAskTurn(
     ctx.takeTurnUsage();
     processed catch |err| switch (err) {
         error.NonInteractivePermissionRequired => {
-            try flushUnclosedStreamToolEnds(ctx, .denied, "NonInteractivePermissionRequired");
+            if (ctx.output_mode.streamsEvents() and !ctx.processInterruptRequested()) {
+                try flushUnclosedStreamToolEnds(ctx, .denied, "NonInteractivePermissionRequired");
+            }
             var result = try takePromptRunResult(ctx, alloc);
             result.exit_code = 1;
             result.error_code = "NonInteractivePermissionRequired";
@@ -2530,6 +2558,11 @@ fn takePromptRunResult(ctx: *AskContext, alloc: Allocator) !PromptRunResult {
     else
         @constCast(&.{});
     errdefer if (resolved_provider.len > 0) alloc.free(resolved_provider);
+    const served_name: []u8 = if (ctx.served_model) |kept|
+        try alloc.dupe(u8, kept)
+    else
+        @constCast(&.{});
+    errdefer if (served_name.len > 0) alloc.free(served_name);
     const session_id = if (ctx.v2) |v2|
         // A session exists once its log is on disk (D90).
         try alloc.dupe(u8, if (v2.saved()) v2.id() else "")
@@ -2560,6 +2593,7 @@ fn takePromptRunResult(ctx: *AskContext, alloc: Allocator) !PromptRunResult {
         .output_reader_gone = ctx.output_reader_gone,
         .model = model,
         .resolved_provider = resolved_provider,
+        .served_model = served_name,
         .session_id = session_id,
         .tool_calls = tool_calls,
         .step_count = ctx.step_count,
@@ -3708,6 +3742,7 @@ fn pushEvent(raw_ctx: *anyopaque, event: WorkerEvent) !void {
             if (ctx.resolved_provider) |old| ctx.alloc.free(old);
             ctx.resolved_provider = try ctx.alloc.dupe(u8, slug);
         },
+        .model_call => |record| try noteServedModel(ctx, record.served_model),
         .turn_phase_update => |update| {
             if (ctx.presenter) |presenter| {
                 presenter.setThinking(update.phase == .thinking) catch |err| {
@@ -3759,7 +3794,7 @@ fn pushText(raw_ctx: *anyopaque, emission: agent_runtime.TextEmission) !void {
             .terminal, .terminal_no_color => try ctx.presenter.?.pushText(text),
             .quiet, .json, .stream_events, .raw => {},
         },
-        .operational => |text| switch (ctx.output_mode) {
+        .operational, .turn_failure, .saved_reply => |text| switch (ctx.output_mode) {
             .terminal, .terminal_no_color => try ctx.presenter.?.pushText(text),
             .quiet, .json, .stream_events, .raw => try ctx.writeStderr(text),
         },
@@ -3884,15 +3919,33 @@ fn resolvePathOrParent(alloc: Allocator, path: []const u8) Allocator.Error!?[]u8
         // Unresolvable targets stay unchanged at their original path.
         else => {},
     }
-    const dir = std.Io.Dir.path.dirname(path) orelse return null;
-    const base = std.Io.Dir.path.basename(path);
-    if (base.len == 0 or std.mem.eql(u8, base, ".") or std.mem.eql(u8, base, "..")) return null;
-    const resolved_parent = io_mod.realpathAlloc(alloc, dir) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        // Unresolvable parent folders keep the original model path.
-        else => return null,
-    };
-    return try std.Io.Dir.path.join(alloc, &.{ resolved_parent, base });
+    var suffix_parts: std.ArrayList([]const u8) = .empty;
+    defer suffix_parts.deinit(alloc);
+
+    var cur = path;
+    while (true) {
+        const dir = std.Io.Dir.path.dirname(cur) orelse return null;
+        const base = std.Io.Dir.path.basename(cur);
+        if (base.len == 0 or std.mem.eql(u8, base, ".") or std.mem.eql(u8, base, "..")) return null;
+        try suffix_parts.append(alloc, base);
+        if (io_mod.realpathAlloc(alloc, dir)) |resolved_ancestor| {
+            defer alloc.free(resolved_ancestor);
+            var joined = try alloc.dupe(u8, resolved_ancestor);
+            errdefer alloc.free(joined);
+            var idx = suffix_parts.items.len;
+            while (idx > 0) {
+                idx -= 1;
+                const next = try std.Io.Dir.path.join(alloc, &.{ joined, suffix_parts.items[idx] });
+                alloc.free(joined);
+                joined = next;
+            }
+            return joined;
+        } else |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            // Walk up to the nearest existing ancestor; keep original path if none resolves.
+            else => cur = dir,
+        }
+    }
 }
 
 fn resolveStreamTargetInWorkspace(
@@ -4238,7 +4291,41 @@ fn writeNoticeLine(ctx: *AskContext, text: []const u8) !void {
     try ctx.writeStderr("\n");
 }
 
-fn pushSessionNotice(raw_ctx: *anyopaque, text: []const u8) !void {
+/// Keeps the model that answered in place of the requested one for
+/// `fx ask --json`. The last model call of the run decides: a call that
+/// matched the requested model clears what an earlier call kept. The
+/// person's notice comes from the agent's session notice path.
+fn noteServedModel(ctx: *AskContext, served: ?[]const u8) !void {
+    const kept: ?[]u8 = if (served) |name| try ctx.alloc.dupe(u8, name) else null;
+    if (ctx.served_model) |old| ctx.alloc.free(old);
+    ctx.served_model = kept;
+}
+
+/// Marks the served-model notices a resumed session already showed, from the
+/// model calls it saved, so the resumed request does not repeat them.
+fn primeServedModelNotices(ctx: *AskContext, history: []const types.HistoryTurn) !void {
+    for (history) |turn| switch (turn) {
+        .assistant => |entry| try primeExecutionCalls(ctx, entry.execution, entry.saved_execution),
+        .interrupted => |entry| try primeExecutionCalls(ctx, entry.execution, entry.saved_execution),
+        .compacted_summary => {},
+    };
+}
+
+fn primeExecutionCalls(ctx: *AskContext, execution: types.ExecutionMemory, saved: ?types.ExecutionMemory) !void {
+    try primeModelCalls(ctx, execution.model_calls);
+    if (saved) |whole| try primeModelCalls(ctx, whole.model_calls);
+}
+
+fn primeModelCalls(ctx: *AskContext, calls: []const types.ModelCallRecord) !void {
+    for (calls) |call| {
+        const served = call.served_model orelse continue;
+        const text = try served_model.notice(ctx.alloc, call.model, served);
+        defer ctx.alloc.free(text);
+        _ = try ctx.session.claimContextNotice(ctx.alloc, text);
+    }
+}
+
+fn pushSessionNotice(raw_ctx: *anyopaque, _: []const u8, text: []const u8) !void {
     const ctx: *AskContext = @ptrCast(@alignCast(raw_ctx));
     if (!try ctx.session.claimContextNotice(ctx.alloc, text)) return;
     try pushSystemNotice(raw_ctx, text);
@@ -5013,6 +5100,10 @@ fn writeFinalJsonFields(writer: *std.Io.Writer, result: PromptRunResult) !void {
     try writer.print(",\"exit_code\":{d}", .{result.exit_code});
     try writer.writeAll(",\"model\":");
     try std.json.Stringify.value(result.model, .{}, writer);
+    if (result.served_model.len > 0) {
+        try writer.writeAll(",\"served_model\":");
+        try std.json.Stringify.value(result.served_model, .{}, writer);
+    }
     try writer.writeAll(",\"resolved_provider\":");
     if (result.resolved_provider.len > 0) {
         try std.json.Stringify.value(result.resolved_provider, .{}, writer);
@@ -5229,7 +5320,7 @@ fn promptRealPermissionApproval(
     var read_buf: [256]u8 = undefined;
     var reader = std.Io.File.stdin().reader(zio, &read_buf);
     const line = reader.interface.takeDelimiter('\n') catch |err| {
-        if (ui_terminal.terminalGone(std.posix.STDIN_FILENO, err)) return error.TerminalHungUp;
+        if (ui_terminal.lineReadGone(std.posix.STDIN_FILENO, err, reader.err)) return error.TerminalHungUp;
         return .deny;
     };
     if (line == null and ui_terminal.terminalInputGone(std.posix.STDIN_FILENO)) return error.TerminalHungUp;
@@ -11407,6 +11498,63 @@ test "NonInteractivePermissionRequired closes started stream tools and fills mod
     try std.testing.expectEqualStrings("NonInteractivePermissionRequired", p4.value.object.get("error").?.string);
 }
 
+fn testProcessQueuedPromptPermissionDeniedWhenInterrupted(
+    agent: *agent_runtime.Agent,
+    deps: *const agent_runtime.AgentRuntimeDeps,
+    _: ?agent_runtime.SemanticPresentationSink,
+    _: agent_runtime.LifecycleContext,
+    _: agent_runtime.Config,
+    _: worker_runtime.QueuedPrompt,
+) !void {
+    agent.startTurn();
+    agent.observeUsage(.{ .input_tokens = 11, .output_tokens = 2 });
+    const ctx: *AskContext = @ptrCast(@alignCast(deps.ctx));
+    try ctx.tool_call_records.append(ctx.alloc, .{
+        .name = try ctx.alloc.dupe(u8, "write_file"),
+        .status = try ctx.alloc.dupe(u8, "error"),
+    });
+    try pushToolLifecycle(deps.ctx, .{ .authoritative_started = .{
+        .id = .{ .turn_id = 1, .call_id = "call_perm_int_1" },
+        .reconciles_provisional_call_id = null,
+        .tool_name = "write_file",
+        .activity_kind = .write,
+        .arguments_json = "{\"path\":\"out.txt\",\"content\":\"hi\"}",
+    } });
+    ctx.use_process_interrupt_flag = true;
+    headless_interrupt.cancel_requested.store(true, .seq_cst);
+    return error.NonInteractivePermissionRequired;
+}
+
+test "NonInteractivePermissionRequired skips flushUnclosedStreamToolEnds when interrupt requested" {
+    const alloc = std.testing.allocator;
+    headless_interrupt.cancel_requested.store(false, .seq_cst);
+    defer headless_interrupt.cancel_requested.store(false, .seq_cst);
+
+    var stdout_capture: TestCapture = .{};
+    defer stdout_capture.deinit(alloc);
+    var stderr_capture: TestCapture = .{};
+    defer stderr_capture.deinit(alloc);
+
+    const deps = testPromptRunDepsWithProcess(&stdout_capture, &stderr_capture, testProcessQueuedPromptPermissionDeniedWhenInterrupted);
+    const exit_code = try runWithDeps(alloc, &.{ "--stream-events", "--no-save", "hello" }, testConfig(), deps);
+    try std.testing.expectEqual(interruptStreamResultExitCode(true), exit_code);
+
+    const out = std.mem.trimEnd(u8, stdout_capture.bytes.items, "\n");
+    var lines = std.mem.splitScalar(u8, out, '\n');
+    const l1 = lines.next() orelse return error.TestExpectedEqual;
+    const l2 = lines.next() orelse return error.TestExpectedEqual;
+    try std.testing.expect(lines.next() == null);
+
+    var p1 = try std.json.parseFromSlice(std.json.Value, alloc, l1, .{});
+    defer p1.deinit();
+    try std.testing.expectEqualStrings("turn_start", p1.value.object.get("type").?.string);
+
+    var p2 = try std.json.parseFromSlice(std.json.Value, alloc, l2, .{});
+    defer p2.deinit();
+    try std.testing.expectEqualStrings("tool_start", p2.value.object.get("type").?.string);
+    try std.testing.expectEqualStrings("call_perm_int_1", p2.value.object.get("call_id").?.string);
+}
+
 test "pushRouteRecoveryStatus suppresses content_filter and safety notices in stream_events like json" {
     const alloc = std.testing.allocator;
     for ([_]OutputMode{ .json, .stream_events }) |mode| {
@@ -11563,4 +11711,33 @@ test "formatStreamStartTarget resolves symlinked workspace paths and keeps outsi
     }, null);
     defer alloc.free(unresolvable_target);
     try std.testing.expectEqualStrings(unresolvable_path, unresolvable_target);
+}
+
+test "formatStreamStartTarget abbreviates nested new files under symlinked workspace" {
+    const alloc = std.testing.allocator;
+    const registry = builtin_tools.advertisement_set.registry;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io_mod.getIo(), "real/a");
+    try tmp.dir.symLink(io_mod.getIo(), "real", "link", .{ .is_directory = true });
+
+    const tmp_root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(tmp_root);
+    const workspace_root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "real");
+    defer alloc.free(workspace_root);
+    const link_root = try std.Io.Dir.path.join(alloc, &.{ tmp_root, "link" });
+    defer alloc.free(link_root);
+
+    const nested_new = try std.Io.Dir.path.join(alloc, &.{ link_root, "a", "b", "c", "new.txt" });
+    defer alloc.free(nested_new);
+    const nested_args = try std.json.Stringify.valueAlloc(alloc, .{ .path = nested_new, .content = "hi" }, .{});
+    defer alloc.free(nested_args);
+    const target = try formatStreamStartTarget(alloc, registry, workspace_root, .{
+        .id = "w_nested",
+        .name = "write_file",
+        .arguments_json = nested_args,
+    }, null);
+    defer alloc.free(target);
+    try std.testing.expectEqualStrings("a/b/c/new.txt", target);
 }

@@ -230,3 +230,12 @@ Local macOS arm64 verification with Zig 0.17.1:
 - Eight targeted loopback ACP checks over startup, saved sessions, and tool updates passed during the merge. Credential-gated E2E cases were skipped.
 - The hooks CLI regression failed without the host guard and passed with it. All three existing project configuration E2E checks and 38 PGSO tests passed.
 - No live provider request was made. This checkpoint does not qualify as a release build. Complete the remaining upstream sync, hosted Linux and macOS checks, and artifact-level Dotrix compatibility before promotion.
+
+## Third Kai upstream sync checkpoint: `3d977c36`
+
+This checkpoint integrates 587 more upstream commits. Its shared TLS loader keeps both CA settings, requires an absolute path for `SSL_CERT_FILE`, and keeps verification on. It preserves saved output-limit outcomes, new upstream saved reasoning, and the project's configuration and hook restrictions.
+
+- Local macOS arm64: Zig build, formatting, CLI shape, public-surface and hooks boundary checks passed.
+- 128 TLS module and dependent unit tests passed. Five fake-provider or MCP HTTPS E2E tests passed, including an untrusted handshake refusal, successful absolute CA file and directory runs, and explicit rejection of unusable CA files.
+- Twelve local ACP checks, four project-configuration and hook E2E checks, and 35 mocked release-workflow tests passed. Live ACP cases were skipped.
+- No paid provider call, real OpenShell test or release was run for this checkpoint. Hosted checks and artifact-level Dotrix verification remain gates.

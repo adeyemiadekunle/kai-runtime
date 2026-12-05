@@ -8,7 +8,6 @@
 //! recorded in the rationale and trace, never gated on. Requires
 //! TYPESAFE_API_KEY; TYPESAFE_BASE_URL overrides the endpoint for tests.
 
-const trust_roots = @import("../../core/shared/trust_roots.zig");
 const std = @import("std");
 const permission_auto_classifier = @import("../../core/permissions/auto_classifier.zig");
 const types = @import("../../core/shared/types.zig");
@@ -367,7 +366,6 @@ fn sendReview(
     var client: std.http.Client = .{ .allocator = alloc, .io = io_mod.getIo() };
     defer client.deinit();
 
-    trust_roots.prime(&client);
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
 

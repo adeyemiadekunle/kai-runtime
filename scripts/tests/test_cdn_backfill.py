@@ -57,7 +57,8 @@ import sys
 sys.stdin.read()
 if os.environ.get("FAKE_CURL_CANCEL"):
     # A cancelled run: the runner sends SIGTERM to the step's shell.
-    os.kill(os.getppid(), signal.SIGTERM)
+    # Bash 3 may put another subshell between curl and the workflow step.
+    os.kill(int(os.environ["FAKE_STEP_PID"]), signal.SIGTERM)
     raise SystemExit(1)
 args = sys.argv[1:]
 url = args[args.index("-X") + 2]
@@ -92,7 +93,7 @@ class BackfillLoopTests(unittest.TestCase):
             (tools / name).chmod(0o755)
         log = root / "curl.log"
         result = subprocess.run(
-            ["bash", "-c", step_script()],
+            ["bash", "-c", 'export FAKE_STEP_PID="$$"\n' + step_script()],
             env={
                 **os.environ,
                 "PATH": f"{tools}{os.pathsep}{os.environ['PATH']}",
