@@ -264,7 +264,7 @@ export type FxTurnEvent = { correlationId?: string } & (
       inputTruncated: true;
       inputPreview: string;
     }
-  | { type: "tool_end"; id: string; name: string; content?: string; isError: boolean };
+  | { type: "tool_end"; id: string; name: string; content?: string; isError: boolean });
 
 /** Token usage. Each count is present when the provider reported it. */
 export interface FxUsage {

@@ -256,3 +256,11 @@ The fifth merge integrates the remaining 2,664 upstream commits. All 6,552 are n
 - 69 focused Zig tests, 11 loopback TLS checks, 11 ACP checks, four project-configuration and hook checks, and 123 static or mocked workflow tests passed.
 - The freshly built SDK passed the native-to-native journal integration and correlation suite, including old released fixtures and capped-answer replay. This is not Dotrix's two-artifact Postgres test.
 - Live provider cases were not run. Hosted Linux/macOS, Dotrix old-writer/new-reader integration, and OpenShell on the released binary remain separate gates.
+
+## Hosted CI follow-up for Kai Runtime PR #34
+
+The failures at `4d2e372ab` came from four integration gaps: the shared CA-file constant was missing from the upgrade cancellation test build, the shard manifest omitted two fork unit-test modules, upstream ACP fixtures did not explicitly select their child profiles, and a TypeScript turn-event declaration was missing its closing parenthesis. The fork admission test now checks the parsed JSON response, so its expectation no longer hides later test diagnostics from the direct-write audit. Certificate verification, explicit profile admission, and the direct-write rules are unchanged (R0.2, R4.1–R4.3, R7.1, R7.4, R7.6).
+
+Local macOS arm64 verification with Zig 0.17.1: CLI build and focused Zig tests passed; the rebuilt CLI also passed 11 loopback TLS cases. The four direct-write audit cases, the three-shard manifest check, 118 Python corpus and sharding tests, SDK consumer type checks, and the native correlation-ID smoke test passed.
+
+No live provider call or publish was made. Linux and macOS CI must pass on the repaired PR head before staging promotion.

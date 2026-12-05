@@ -9,6 +9,7 @@ Changes on the Kai runtime fork (adeyemiadekunle/kai-runtime) since the fx 0.0.1
 - Synced all 6,552 upstream commits through `0ad557780` (fx 0.0.19). The fork keeps Kai release identification, private release workflows, sandbox and repository-configuration restrictions, background-shell metadata, and the fork's subagent limits. See the upstream 0.0.19 notes below.
 - OpenShell's absolute `SSL_CERT_FILE` works across the shared TLS clients; `SSL_CERT_DIR` remains supported. Disabling project configuration prevents all workspace hook files from loading, while user-owned hooks keep their opt-in and trust settings.
 - The updated journal writes output-limit outcomes as version 6 and still reads earlier Kai version-5 outcomes. Upstream crash-resume records use version 5; output-limited checkpoints retain version 5 in their separate format.
+- Restored the shared CA-file setting used by the upgrade cancellation test, registered two fork test modules, and updated the ACP approval fixtures to name their child profiles explicitly. Fixed the SDK's turn-event type declaration so TypeScript can read it with `correlationId` intact. Certificate verification and permission checks are unchanged.
 
 ### New Features
 

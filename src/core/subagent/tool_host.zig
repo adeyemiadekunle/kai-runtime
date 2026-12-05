@@ -9112,15 +9112,18 @@ test "a new subagent named after a profile starts only as that profile" {
 
     // Without the profile it would run in main, with every tool its parent has.
     const unnamed = try callTool(runtime, arena, .{ .message = .{ .agent = "explorer", .message = "look" } }, "call-1", null);
-    try std.testing.expectStringStartsWith(unnamed, "{\"ok\":false");
-    try std.testing.expect(std.mem.find(u8, unnamed, "\"error_code\":\"profile_named\"") != null);
+    const Admission = struct { ok: bool, error_code: ?[]const u8 = null };
+    const refused = try std.json.parseFromSliceLeaky(Admission, arena, unnamed, .{ .ignore_unknown_fields = true });
+    try std.testing.expect(!refused.ok);
+    try std.testing.expectEqualStrings("profile_named", refused.error_code orelse return error.MissingRefusalCode);
     var before = try parent.stateStore().load(alloc);
     defer before.deinit(alloc);
     try std.testing.expect(before.findPersistent("explorer") == null);
 
     // With it, it starts; its next message needs no profile.
     const named = try callTool(runtime, arena, .{ .message = .{ .agent = "explorer", .message = "look", .profile = "explorer" } }, "call-2", null);
-    try std.testing.expectStringStartsWith(named, "{\"ok\":true");
+    const admitted = try std.json.parseFromSliceLeaky(Admission, arena, named, .{ .ignore_unknown_fields = true });
+    try std.testing.expect(admitted.ok);
     try waitUntilQuiet(runtime);
     const again = try callTool(runtime, arena, .{ .message = .{ .agent = "explorer", .message = "and this" } }, "call-3", null);
     try std.testing.expect(std.mem.find(u8, again, "profile_named") == null);

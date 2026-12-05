@@ -19099,7 +19099,7 @@ describe("acp: model-independent", () => {
         // Main ends the turn that delegated; the child's note wakes its next.
         if (body.includes("main_delegate")) return finalText("MAIN_SENT");
         return fakeGatewayToolCall("main_delegate", "subagent", {
-          request: { action: "message", agent: "writer", message: "Write the file." },
+          request: { action: "message", agent: "writer", profile: "writer", message: "Write the file." },
         });
       });
       let client: AcpClient | undefined;
@@ -19183,7 +19183,7 @@ describe("acp: model-independent", () => {
         // Main ends the turn that delegated; the child's note wakes its next.
         if (body.includes("main_delegate")) return finalText("MAIN_SENT");
         return fakeGatewayToolCall("main_delegate", "subagent", {
-          request: { action: "message", agent: "writer", message: "Write the file." },
+          request: { action: "message", agent: "writer", profile: "writer", message: "Write the file." },
         });
       });
       let client: AcpClient | undefined;
@@ -19244,7 +19244,7 @@ describe("acp: model-independent", () => {
         if (body.includes("I wait for your approval to run")) return finalText("MAIN_LEFT_UNANSWERED");
         if (body.includes("main_delegate")) return finalText("MAIN_SENT");
         return fakeGatewayToolCall("main_delegate", "subagent", {
-          request: { action: "message", agent: "writer", message: "Write the file." },
+          request: { action: "message", agent: "writer", profile: "writer", message: "Write the file." },
         });
       });
       let client: AcpClient | undefined;
@@ -19302,7 +19302,7 @@ describe("acp: model-independent", () => {
         if (body.includes("I wait for your approval to run")) return finalText("MAIN_LEFT_UNANSWERED");
         if (body.includes("main_delegate")) return finalText("MAIN_SENT");
         return fakeGatewayToolCall("main_delegate", "subagent", {
-          request: { action: "message", agent: "writer", message: "Write the file." },
+          request: { action: "message", agent: "writer", profile: "writer", message: "Write the file." },
         });
       });
       let client: AcpClient | undefined;
@@ -19356,7 +19356,7 @@ describe("acp: model-independent", () => {
         if (body.includes("I wait for your approval to run")) return finalText("MAIN_LEFT_UNANSWERED");
         if (body.includes("main_delegate")) return finalText("MAIN_SENT");
         return fakeGatewayToolCall("main_delegate", "subagent", {
-          request: { action: "message", agent: "writer", message: "Write the file." },
+          request: { action: "message", agent: "writer", profile: "writer", message: "Write the file." },
         });
       });
       let client: AcpClient | undefined;
@@ -19427,7 +19427,7 @@ describe("acp: model-independent", () => {
         if (body.includes("I wait for your approval to run")) return finalText("LEFT_UNANSWERED");
         if (body.includes("m_sh")) return finalText("SENT");
         return fakeGatewayToolCall("m_sh", "subagent", {
-          request: { action: "message", agent: "runner", message: "Run the shell command twice." },
+          request: { action: "message", agent: "runner", profile: "runner", message: "Run the shell command twice." },
         });
       });
       let client: AcpClient | undefined;
@@ -19490,7 +19490,7 @@ describe("acp: model-independent", () => {
         if (body.includes("I wait for your approval to run")) return finalText("LEFT_UNANSWERED");
         if (body.includes("m_sh")) return finalText("SENT");
         return fakeGatewayToolCall("m_sh", "subagent", {
-          request: { action: "message", agent: "runner", message: "Run the shell command." },
+          request: { action: "message", agent: "runner", profile: "runner", message: "Run the shell command." },
         });
       });
       let client: AcpClient | undefined;
@@ -19547,7 +19547,7 @@ describe("acp: model-independent", () => {
         if (body.includes("I wait for your approval to run")) return finalText("LEFT_UNANSWERED");
         if (body.includes("m_mcp")) return finalText("SENT");
         return fakeGatewayToolCall("m_mcp", "subagent", {
-          request: { action: "message", agent: "caller", message: "Call mcp_fixture_echo." },
+          request: { action: "message", agent: "caller", profile: "caller", message: "Call mcp_fixture_echo." },
         });
       });
       let client: AcpClient | undefined;
@@ -19648,9 +19648,9 @@ describe("acp: model-independent", () => {
         }
         if (body.includes(`spawn_${round}_w1`)) return finalText("SPAWNED");
         return fakeGatewaySse([
-          { type: "tool-call", toolCallId: `spawn_${round}_w1`, toolName: "subagent", input: { request: { action: "message", agent: "w1", message: `TASK_W1_${round}` } } },
-          { type: "tool-call", toolCallId: `spawn_${round}_w2`, toolName: "subagent", input: { request: { action: "message", agent: "w2", message: `TASK_W2_${round}` } } },
-          { type: "tool-call", toolCallId: `spawn_${round}_w3`, toolName: "subagent", input: { request: { action: "message", agent: "w3", message: `TASK_W3_${round}` } } },
+          { type: "tool-call", toolCallId: `spawn_${round}_w1`, toolName: "subagent", input: { request: { action: "message", agent: "w1", profile: "w1", message: `TASK_W1_${round}` } } },
+          { type: "tool-call", toolCallId: `spawn_${round}_w2`, toolName: "subagent", input: { request: { action: "message", agent: "w2", profile: "w2", message: `TASK_W2_${round}` } } },
+          { type: "tool-call", toolCallId: `spawn_${round}_w3`, toolName: "subagent", input: { request: { action: "message", agent: "w3", profile: "w3", message: `TASK_W3_${round}` } } },
           { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
         ]);
       });
@@ -19710,7 +19710,7 @@ describe("acp: model-independent", () => {
         }
         if (body.includes("m_sh")) return finalText("SENT");
         return fakeGatewayToolCall("m_sh", "subagent", {
-          request: { action: "message", agent: "runner", message: "Run shell." },
+          request: { action: "message", agent: "runner", profile: "runner", message: "Run shell." },
         });
       });
       let client: AcpClient | undefined;
@@ -19783,7 +19783,7 @@ describe("acp: model-independent", () => {
         if (body.includes("I wait for your approval")) return finalText("LEFT_UNANSWERED");
         if (body.includes("m_tty")) return finalText("SENT");
         return fakeGatewayToolCall("m_tty", "subagent", {
-          request: { action: "message", agent: "term", message: "Start cat tty and interact twice." },
+          request: { action: "message", agent: "term", profile: "term", message: "Start cat tty and interact twice." },
         });
       });
       try {

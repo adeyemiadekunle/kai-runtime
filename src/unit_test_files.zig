@@ -203,6 +203,7 @@ test {
     _ = @import("core/config/model_preferences.zig");
     _ = @import("core/config/model_provider.zig");
     _ = @import("core/config/profile_shortcuts.zig");
+    _ = @import("core/config/project_config_setting.zig");
     _ = @import("core/config/prompt_policy.zig");
     _ = @import("core/config/request_fragment.zig");
     _ = @import("core/config/served_model.zig");
@@ -341,6 +342,7 @@ test {
     _ = @import("core/mcp/tool_names.zig");
     _ = @import("core/mcp/tool_result.zig");
     _ = @import("core/mcp/tool_search.zig");
+    _ = @import("core/mcp/workspace_config.zig");
     _ = @import("core/mcp_host/config.zig");
     _ = @import("core/mcp_host/config_file.zig");
     _ = @import("core/mcp_host/credentials.zig");

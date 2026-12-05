@@ -151,8 +151,10 @@ export async function images(): Promise<void> {
 
 // README steering and follow-ups.
 export async function steering(agent: FxEngine): Promise<void> {
-  const turn: FxEngineTurn = agent.prompt("Build the feature.");
+  const turn: FxEngineTurn = agent.prompt("Build the feature.", { correlationId: "build-42" });
+  assertType<Equal<typeof turn.correlationId, string | undefined>>();
   for await (const event of turn) {
+    assertType<Equal<typeof event.correlationId, string | undefined>>();
     if (event.type === "tool_end" && event.name === "read_file") {
       await turn.steer("Keep the public API backward compatible.");
     }
