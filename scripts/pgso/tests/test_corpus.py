@@ -444,7 +444,8 @@ class PgsoCorpusTests(unittest.TestCase):
             tuple(test_file for test_file, _ in corpus.intentional_exclusions),
         )
         self.assertEqual(37, len(corpus.scenarios))
-        self.assertEqual(91, len(corpus.candidate_scenarios))
+        # Upstream scenarios plus the Kai project-config verification.
+        self.assertEqual(92, len(corpus.candidate_scenarios))
         self.assertEqual(
             {
                 "direct-help": 100,
