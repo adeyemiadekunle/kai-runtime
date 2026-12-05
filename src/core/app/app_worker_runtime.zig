@@ -9,6 +9,8 @@ const app_permission_runtime = @import("app_permission_runtime.zig");
 const token_pass_check = @import("token_pass_check.zig");
 const app_session_runtime = @import("app_session_runtime.zig");
 const app_agents_runtime = @import("app_agents_runtime.zig");
+const app_commands = @import("app_commands.zig");
+const personal_shortcut_runtime = @import("personal_shortcut_runtime.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const diff_mod = @import("../output/diff.zig");
 const file_mutation_contract = @import("../tooling/file_mutation_contract.zig");
@@ -26,11 +28,13 @@ const ui_render = @import("../../ui/render.zig");
 const activity_runtime = @import("../output/activity_runtime.zig");
 const worker_status = @import("../output/worker_status.zig");
 const core_input_runtime = @import("../input/runtime.zig");
+const pasted_blocks = @import("../input/pasted_blocks.zig");
 const render_input = @import("../../ui/footer/render_input.zig");
 const interaction_state = @import("../../ui/footer/interaction_state.zig");
 const render_request = @import("../../ui/render_request.zig");
 const transcript_runtime = @import("../../ui/transcript/runtime.zig");
 const program_status = @import("../../ui/terminal/program_status.zig");
+const approval_ui = @import("../../ui/footer/approval_ui.zig");
 
 const WorkerEvent = worker_runtime.WorkerEvent;
 const HeadSegmentScan = worker_runtime.HeadSegmentScan;
@@ -65,6 +69,7 @@ fn discardCodeBlock(_: *anyopaque, block: assistant_presentation.CodeBlockPayloa
 }
 
 fn discardThematicRule(_: *anyopaque) !void {}
+fn discardPicker(_: *anyopaque) !void {}
 fn discardAssistantTail(_: *anyopaque, events: []assistant_presentation.Event) !void {
     assistant_presentation.freeEventSlice(std.heap.c_allocator, events);
 }
@@ -95,6 +100,7 @@ pub const WorkerEventHandlers = struct {
     /// false when nothing is pending and the line is written now.
     hold_model_call: *const fn (*anyopaque, types.ModelCallRecord) anyerror!bool = holdNoModelCall,
     open_model_picker: *const fn (*anyopaque) anyerror!void,
+    open_google_api_key_picker: *const fn (*anyopaque) anyerror!void = discardPicker,
     semantic_notice: *const fn (*anyopaque, types.SemanticNotice) anyerror!void,
     credential_refreshed: *const fn (*anyopaque, credentials.Credential) anyerror!void = discardCredentialRefresh,
     command_output: *const fn (*anyopaque, ?types.ToolLifecycleId, command_output_content.Stream, []const u8) anyerror!void,
@@ -423,6 +429,7 @@ pub fn Runtime(comptime App: type) type {
             return switch (event) {
                 .assistant_presentation,
                 .open_model_picker,
+                .open_google_api_key_picker,
                 .semantic_notice,
                 .command_output,
                 .turn_token_update,
@@ -676,13 +683,13 @@ pub fn Runtime(comptime App: type) type {
             return error.ContextCompactionPersistenceUnavailable;
         }
 
-        pub fn propagateGrant(app: *App, agent: *AppAgent, tool_name: []const u8, target_path: []const u8) !void {
+        pub fn propagateGrant(app: *App, agent: *AppAgent, tool_name: []const u8, target_path: []const u8, shell_epoch: u64) !void {
             if (comptime @hasDecl(App, "propagateGrant")) {
-                try app.propagateGrant(tool_name, target_path);
+                try app.propagateGrant(tool_name, target_path, shell_epoch);
                 return;
             }
-            try app_permission_runtime.Runtime(App).allowAtOnce(app, agent, tool_name, target_path);
-            try agent.worker.propagateGrant(std.heap.c_allocator, tool_name, target_path);
+            try app_permission_runtime.Runtime(App).allowAtOnce(app, agent, tool_name, target_path, shell_epoch);
+            try agent.worker.propagateGrant(std.heap.c_allocator, tool_name, target_path, shell_epoch);
         }
 
         pub fn pushEvent(app: *App, agent: *AppAgent, event: WorkerEvent) !void {
@@ -836,6 +843,30 @@ pub fn Runtime(comptime App: type) type {
             try pushOwnedEvent(app, agent, .{ .diff_block = payload });
         }
 
+        /// Mirrors the pending request's file review into the approval prompt.
+        /// The prompt gets its own copy, taken under the worker's lock
+        /// (`WorkerRuntime.copyPendingReview`): the tool call that built the
+        /// review frees it as soon as its request is answered, and the answer
+        /// can come from another thread, so the snapshot's pointer only tells
+        /// one review from another and is never read. Returns whether the
+        /// prompt's review changed.
+        fn syncApprovalReview(
+            app: *App,
+            agent: *AppAgent,
+            waiting: ?worker_runtime.PendingPermissionReview,
+        ) bool {
+            const prompt = &agent.approval_prompt;
+            if (waiting) |pending| {
+                if (prompt.reviewCopyMatches(pending.request_id, pending.review)) return false;
+                const review = agent.worker.copyPendingReview(app.alloc, pending.request_id) catch |err| {
+                    debug_trace.logf("approval", "review copy dropped request={d} reason={s}", .{ pending.request_id, @errorName(err) });
+                    return false;
+                };
+                return prompt.adoptReview(app.alloc, pending.request_id, pending.review, review);
+            }
+            return prompt.adoptReview(app.alloc, null, null, null);
+        }
+
         pub fn syncState(
             app: *App,
             agent: *AppAgent,
@@ -875,19 +906,21 @@ pub fn Runtime(comptime App: type) type {
                 false
             else
                 agent.approval_prompt.syncRequest(app.alloc, pending_request) catch false;
-            const review_changed = if (comptime @hasDecl(@TypeOf(agent.approval_prompt), "syncReview")) blk: {
+            const review_changed = if (comptime @hasDecl(@TypeOf(agent.approval_prompt), "adoptReview") and
+                @hasDecl(@TypeOf(agent.worker), "copyPendingReview"))
+            blk: {
                 if (keep_lent) break :blk false;
-                const review = if (comptime @hasField(@TypeOf(snapshot), "pending_permission_review"))
+                const waiting: ?worker_runtime.PendingPermissionReview = if (comptime @hasField(@TypeOf(snapshot), "pending_permission_review"))
                     if (snapshot.pending_permission_review) |pending|
                         if (pending_request) |request|
-                            if (pending.request_id == request.id) pending.review else null
+                            if (pending.request_id == request.id) pending else null
                         else
                             null
                     else
                         null
                 else
                     null;
-                break :blk agent.approval_prompt.syncReview(review);
+                break :blk syncApprovalReview(app, agent, waiting);
             } else false;
             if (approval_changed and in_child and agent.approval_prompt.isActive()) {
                 debug_trace.eventf("host", "approval_requested", .{}, "agent={s}", .{subagentIdOf(app, agent).?});
@@ -976,6 +1009,11 @@ pub fn Runtime(comptime App: type) type {
             return app.subagentIdOf(agent);
         }
 
+        fn screenSubagentsWorking(app: *App) bool {
+            if (comptime !@hasDecl(App, "screenSubagentsWorking")) return false;
+            return app.screenSubagentsWorking();
+        }
+
         /// True when `agent` is a subagent's, on screen or not.
         fn isSubagent(_: *const App, agent: *const AppAgent) bool {
             if (comptime !@hasField(App, "screen_owner")) return false;
@@ -995,14 +1033,12 @@ pub fn Runtime(comptime App: type) type {
         fn reportProgramStatus(app: *App, agent: *AppAgent, busy: bool, compaction: compaction_activity.Snapshot) void {
             if (offScreen(app, agent)) return;
             app.program_status.noteCompaction(compaction);
+            var message: program_status.MessageBuilder = .{};
             const activity: program_status.Activity = if (agent.approval_prompt.isActive())
-                .{ .blocked = .{
-                    .kind = .permission,
-                    .message = if (agent.approval_prompt.request) |*request| request.view().label else "",
-                } }
+                .{ .blocked = .{ .kind = .permission, .message = permissionMessage(agent, &message) } }
             else if (agent.question_prompt.isActive())
-                .{ .blocked = .{ .kind = .question, .message = activeQuestionText(app, agent) } }
-            else if (busy)
+                .{ .blocked = .{ .kind = .question, .message = questionMessage(agent, &message) } }
+            else if (busy or screenSubagentsWorking(app))
                 .working
             else
                 .settled;
@@ -1014,10 +1050,13 @@ pub fn Runtime(comptime App: type) type {
             app.writeProgramStatus(report);
         }
 
-        fn activeQuestionText(_: *const App, agent: *const AppAgent) []const u8 {
-            const projection = agent.question_prompt.projection() orelse return "";
-            const entry = projection.current_entry orelse return "";
-            return entry.question;
+        fn permissionMessage(agent: *const AppAgent, message: *program_status.MessageBuilder) []const u8 {
+            const owned = if (agent.approval_prompt.request) |*request| request else return "";
+            return approval_ui.programStatusMessage(owned.view(), message);
+        }
+
+        fn questionMessage(agent: *const AppAgent, message: *program_status.MessageBuilder) []const u8 {
+            return program_status.questionMessage(agent.question_prompt.projection() orelse return "", message);
         }
 
         /// A turn began with `author`'s prompt.
@@ -1064,12 +1103,22 @@ pub fn Runtime(comptime App: type) type {
             syncState(app, agent, event_handlers.tool_lifecycle);
 
             const now_ms = io_mod.milliTimestamp();
-            _ = advanceVisibleAnimation(
+            const advanced = advanceVisibleAnimation(
                 app,
                 agent,
                 event_handlers.tool_lifecycle,
                 now_ms,
             );
+            if (!advanced) _ = advanceLoadingMarkerBlink(app, now_ms);
+        }
+
+        /// Keeps frames coming while the footer shows a loading marker, such
+        /// as a server that connects in `/mcp`, so the marker blinks with or
+        /// without a turn.
+        fn advanceLoadingMarkerBlink(app: *App, now_ms: i64) bool {
+            if (comptime !@hasField(@TypeOf(app.shell), "loading_marker_active")) return false;
+            if (!app.shell.loading_marker_active) return false;
+            return app.shell.render_requests.requestAnimationDue(now_ms);
         }
 
         fn advanceVisibleAnimation(
@@ -1380,6 +1429,11 @@ pub fn Runtime(comptime App: type) type {
                                     app.shell.markAssistantAttemptStart();
                                 }
                             },
+                            .operational_text_shown => {
+                                if (comptime @hasDecl(@TypeOf(app.shell), "markOperationalText")) {
+                                    app.shell.markOperationalText();
+                                }
+                            },
                             .attempt_restart => |fallback| {
                                 if (!try replaceRestartedAttempt(app)) {
                                     try handlers.append_text(handlers.ctx, fallback);
@@ -1419,6 +1473,11 @@ pub fn Runtime(comptime App: type) type {
                                 if (comptime @hasDecl(App, "notePromptAsked")) {
                                     if (isSubagent(app, agent)) app.notePromptAsked(agent, .question);
                                 }
+                                // Main hears of a wait it cannot answer, with a
+                                // fixed reason and none of the item's text.
+                                if (comptime @hasDecl(App, "noteChildQuestionPrompt")) {
+                                    if (isSubagent(app, agent)) app.noteChildQuestionPrompt(agent, question_snapshot.source);
+                                }
                                 app.shell.render_requests.request(.modal);
                                 if (comptime @hasDecl(App, "dispatchAttentionRequired")) {
                                     app.dispatchAttentionRequired(
@@ -1441,6 +1500,15 @@ pub fn Runtime(comptime App: type) type {
                             break :events;
                         }
                         try handlers.open_model_picker(handlers.ctx);
+                        app.shell.render_requests.request(.modal);
+                    },
+                    .open_google_api_key_picker => {
+                        if (!try requireAssistantTextDrain(handlers)) {
+                            try retainClaimedEventAndSuffix(agent, &batch, "assistant_text_drain_blocked");
+                            drain_owns_current = false;
+                            break :events;
+                        }
+                        try handlers.open_google_api_key_picker(handlers.ctx);
                         app.shell.render_requests.request(.modal);
                     },
                     .semantic_notice => |notice| {
@@ -1616,26 +1684,116 @@ pub fn Runtime(comptime App: type) type {
                         app.shell.render_requests.request(.footer);
                         try handlers.error_text(handlers.ctx, notice);
                     },
-                    .restore_failed_prompt => |prompt| {
-                        // Never clobber a draft the user typed while the doomed
-                        // turn was still retrying; only an empty composer gets
-                        // the failed prompt back.
-                        if (app.input_runtime.edit_state.input.items.len == 0) {
-                            try app.input_runtime.textReplacementState().replace(app.alloc, prompt);
-                            app.shell.render_requests.request(.footer);
-                        } else {
-                            debug_trace.logf(
-                                "worker",
-                                "event=restore_failed_prompt_skipped reason=composer_occupied",
-                                .{},
-                            );
-                        }
-                    },
+                    .restore_failed_prompt => |prompt| try restoreFailedPrompt(app, agent, prompt),
                 }
             }
 
             lifecycle_cleanup_attempted = true;
             try handlers.tool_lifecycle.finish_batch(app.alloc);
+        }
+
+        /// Puts a failed prompt back into an empty composer as one fresh
+        /// edit, so Undo and Down find nothing from before it. A draft typed
+        /// while the turn retried stays, and the prompt is not restored.
+        fn restoreFailedPrompt(app: *App, agent: *AppAgent, prompt: []const u8) !void {
+            // The composer and its menus belong to the agent on screen. A
+            // hidden agent's prompt goes back to the draft that agent keeps
+            // until it is on screen again.
+            if (offScreen(app, agent)) return restoreHiddenFailedPrompt(app, agent, prompt);
+            if (giveBackBorrowedComposer(app)) app.shell.render_requests.request(.footer);
+            if (app.input_runtime.composerHoldsInput()) {
+                debug_trace.logf("worker", "event=restore_failed_prompt_skipped reason=composer_occupied prompt_bytes={d}", .{prompt.len});
+                return;
+            }
+            try app.input_runtime.textReplacementState().replace(app.alloc, prompt);
+            app.input_runtime.composer_history.resetNavigation(app.alloc);
+            app.shell.render_requests.request(.footer);
+        }
+
+        /// Puts a hidden agent's failed prompt into the draft it keeps off
+        /// screen, unless that draft already holds something.
+        fn restoreHiddenFailedPrompt(app: *App, agent: *AppAgent, prompt: []const u8) !void {
+            if (comptime !@hasField(App, "agent_on_screen")) return;
+            const draft = app_agents_runtime.Runtime(App).hiddenDraftOf(app, agent) orelse {
+                debug_trace.logf("input", "event=restore_failed_prompt_skipped reason=no_hidden_draft prompt_bytes={d}", .{prompt.len});
+                return;
+            };
+            if (draft.holdsInput()) {
+                debug_trace.logf("input", "event=restore_failed_prompt_skipped reason=hidden_draft_occupied prompt_bytes={d}", .{prompt.len});
+                return;
+            }
+            try draft.fillEmpty(app.alloc, prompt);
+            debug_trace.logf("input", "event=restore_failed_prompt_kept_with_hidden_agent prompt_bytes={d}", .{prompt.len});
+        }
+
+        /// Closes every menu that holds the composer as its query, as Esc
+        /// would, and gives back the draft that `/effort` or the model picker
+        /// set aside, so a failed prompt meets the person's real draft and
+        /// never lands in a menu's query. True when one closed.
+        fn giveBackBorrowedComposer(app: *App) bool {
+            if (comptime !@hasDecl(@TypeOf(app.input_runtime), "cancelEffortMenu")) return false;
+            var closed = app.input_runtime.cancelEffortMenu(app.alloc, "failed_prompt_restored");
+            if (comptime @hasField(@TypeOf(app.input_runtime), "usage_menu")) {
+                if (app.input_runtime.usage_menu.active) closed = true;
+                app_commands.Handlers(App).closeUsageMenu(app, "failed_prompt_restored");
+            }
+            var query_menu: ?[]const u8 = null;
+            if (app.input_runtime.help_menu.active) {
+                app.input_runtime.help_menu.close();
+                query_menu = "help";
+            }
+            if (app.input_runtime.settings_menu.active) {
+                app.input_runtime.settings_menu.close();
+                query_menu = "settings";
+            }
+            if (comptime @hasField(App, "model_cache")) {
+                if (app.model_cache.menu.active) {
+                    app.model_cache.closeMenu();
+                    query_menu = "model";
+                }
+            }
+            if (comptime @hasDecl(App, "mcpHostMenuKey")) {
+                if (app.mcp.hostMenuActive()) {
+                    app.mcp.closeHostMenu();
+                    query_menu = "mcp";
+                }
+            }
+            if (comptime @hasField(App, "skills")) {
+                if (app.skills.menu.active and !app.skills.menu.origin.isMention()) {
+                    app.skills.closeMenu();
+                    query_menu = "skills";
+                }
+            }
+            if (comptime agents.hasAgentField(App, "session_persistence")) {
+                const agent = agents.screenAgentOf(app);
+                if (agent.session_persistence.session_picker.active) {
+                    app_session_runtime.Runtime(App).cancelSessionPickerToComposer(app, agent);
+                    query_menu = "sessions";
+                }
+            }
+            if (query_menu) |menu| {
+                debug_trace.logf("input", "menu closed and its query cleared reason=failed_prompt_restored menu={s} query_bytes={d}", .{ menu, app.input_runtime.edit_state.input.items.len });
+                app.input_runtime.inputResetState().clearCurrent(app.alloc);
+                pasted_blocks.clearBlocks(app.alloc, &app.input_runtime.entities.pasted_blocks);
+                closed = true;
+            }
+            // The agent list gives its draft back as it closes.
+            if (comptime @hasDecl(App, "openAgentsMenu")) {
+                if (app_agents_runtime.Runtime(App).closeMenu(app)) closed = true;
+            }
+            if (app.input_runtime.card_model_picker_draft != null) {
+                debug_trace.logf("input", "card model picker closed and its query cleared reason=failed_prompt_restored query_bytes={d}", .{app.input_runtime.edit_state.input.items.len});
+                if (comptime @hasField(App, "model_choice_target")) app.model_choice_target = null;
+                app.input_runtime.inputResetState().clearCurrent(app.alloc);
+                pasted_blocks.clearBlocks(app.alloc, &app.input_runtime.entities.pasted_blocks);
+                _ = app.input_runtime.restoreModelPickerDraft(app.alloc);
+                closed = true;
+            }
+            if (app.input_runtime.model_picker_draft != null) {
+                debug_trace.logf("input", "model picker closed and its query cleared reason=failed_prompt_restored query_bytes={d}", .{app.input_runtime.edit_state.input.items.len});
+            }
+            if (app.input_runtime.restoreShortcutModelPickerDraft(app.alloc)) closed = true;
+            return closed;
         }
 
         /// Replaces what the TUI showed of an answer attempt that restarts:
@@ -1725,6 +1883,7 @@ pub fn Runtime(comptime App: type) type {
             if (comptime agents.hasAgentField(App, "child_run")) {
                 if (lifecycle == .turn_finished) app_agents_runtime.Runtime(App).noteChildTurnFinished(app, agent, lifecycle.turn_finished);
             }
+            if (lifecycle == .turn_finished) personal_shortcut_runtime.Runtime(App).reloadAfterTurn(app);
             if (transition.applied_activity_kind) |kind| {
                 applyToolActivity(&agent.stream, kind);
             }
@@ -2026,6 +2185,15 @@ const FakeWorker = struct {
         };
     }
 
+    /// A copy of the review the pending request waits on, as
+    /// `WorkerRuntime.copyPendingReview` gives the app one.
+    pub fn copyPendingReview(self: *FakeWorker, alloc: std.mem.Allocator, request_id: u64) std.mem.Allocator.Error!?diff_mod.OwnedReview {
+        const request = self.pending_permission_request orelse return null;
+        if (request.id != request_id) return null;
+        const review = self.pending_permission_review orelse return null;
+        return try diff_mod.OwnedReview.init(alloc, review);
+    }
+
     pub fn interactiveAdmissionSnapshot(self: *FakeWorker) worker_runtime.InteractiveAdmissionSnapshot {
         return self.admission_snapshot;
     }
@@ -2066,7 +2234,7 @@ const FakeWorker = struct {
         self.propagated_history_turns += 1;
     }
 
-    pub fn propagateGrant(self: *FakeWorker, alloc: std.mem.Allocator, tool_name: []const u8, target_path: []const u8) !void {
+    pub fn propagateGrant(self: *FakeWorker, alloc: std.mem.Allocator, tool_name: []const u8, target_path: []const u8, _: u64) !void {
         _ = alloc;
         _ = tool_name;
         _ = target_path;
@@ -2078,12 +2246,23 @@ const FakeApprovalPrompt = struct {
     sync_count: usize = 0,
     force_active: bool = false,
     request: ?permission_request.OwnedPermissionRequest = null,
-    review: ?*const diff_mod.FileReview = null,
+    review: ?diff_mod.OwnedReview = null,
+    /// The review the owned copy was taken from, only to tell one review from
+    /// another, as `ApprovalPrompt` does.
+    review_source: ?*const diff_mod.FileReview = null,
     review_request_id: u64 = 0,
 
     fn deinit(self: *FakeApprovalPrompt, alloc: std.mem.Allocator) void {
         if (self.request) |*request| request.deinit(alloc);
         self.request = null;
+        self.clearReview(alloc);
+    }
+
+    fn clearReview(self: *FakeApprovalPrompt, alloc: std.mem.Allocator) void {
+        if (self.review) |*owned| owned.deinit(alloc);
+        self.review = null;
+        self.review_source = null;
+        self.review_request_id = 0;
     }
 
     fn syncRequest(
@@ -2101,21 +2280,38 @@ const FakeApprovalPrompt = struct {
         const changed = self.request != null;
         if (self.request) |*current| current.deinit(alloc);
         self.request = null;
-        self.review = null;
-        self.review_request_id = 0;
+        self.clearReview(alloc);
         return changed;
     }
 
-    pub fn syncReview(self: *FakeApprovalPrompt, review: ?*const diff_mod.FileReview) bool {
-        const request = self.request orelse {
+    fn reviewCopyMatches(self: *const FakeApprovalPrompt, request_id: u64, source: ?*const diff_mod.FileReview) bool {
+        return self.review_request_id == request_id and self.review_source == source;
+    }
+
+    /// Takes `review` as this fake's copy, freeing it when it cannot keep it,
+    /// as `ApprovalPrompt.adoptReview` does.
+    pub fn adoptReview(
+        self: *FakeApprovalPrompt,
+        alloc: std.mem.Allocator,
+        request_id: ?u64,
+        source: ?*const diff_mod.FileReview,
+        review: ?diff_mod.OwnedReview,
+    ) bool {
+        var incoming = review;
+        const keeps = if (request_id) |id|
+            if (self.request) |request| request.id == id else false
+        else
+            false;
+        if (!keeps) {
+            if (incoming) |*owned| owned.deinit(alloc);
             const changed = self.review != null;
-            self.review = null;
-            self.review_request_id = 0;
+            self.clearReview(alloc);
             return changed;
-        };
-        if (self.review == review and self.review_request_id == request.id) return false;
-        self.review = review;
-        self.review_request_id = if (review == null) 0 else request.id;
+        }
+        self.clearReview(alloc);
+        self.review = incoming;
+        self.review_source = source;
+        self.review_request_id = if (incoming == null) 0 else request_id.?;
         return true;
     }
 
@@ -2124,16 +2320,30 @@ const FakeApprovalPrompt = struct {
     }
 };
 
+const question_prompt = @import("../agent/question_prompt.zig");
+
 const FakeQuestionPrompt = struct {
     active: bool = false,
     activate_on_sync: bool = true,
     sync_count: usize = 0,
     clear_count: usize = 0,
     question: []const u8 = "",
+    options: []const question_prompt.OwnedQuestionOption = &.{},
+    entry_count: usize = 1,
 
-    fn projection(self: *const FakeQuestionPrompt) ?struct { current_entry: ?struct { question: []const u8 } } {
+    fn projection(self: *const FakeQuestionPrompt) ?question_prompt.Projection {
         if (!self.active) return null;
-        return .{ .current_entry = .{ .question = self.question } };
+        return .{
+            .current_entry = .{
+                .question = self.question,
+                .options = self.options,
+                .choice_index = 0,
+                .freeform_buffer = "",
+                .freeform_cursor = 0,
+            },
+            .current_index = 0,
+            .entry_count = self.entry_count,
+        };
     }
 
     fn syncFrom(self: *FakeQuestionPrompt, alloc: std.mem.Allocator, entries: anytype) !void {
@@ -2166,6 +2376,7 @@ const FakeCommandOutputDisplay = struct {
 const FakeShell = struct {
     command_output_display: FakeCommandOutputDisplay = .{},
     shimmer_active: bool = false,
+    loading_marker_active: bool = false,
     native_history_active: bool = false,
     render_requests: render_request.RenderRequestState = .{},
     lifecycle: transcript_runtime.TranscriptRuntime = .{
@@ -2507,15 +2718,22 @@ test "core.app_worker_runtime program status follows decision prompts to the tur
     try tickNoop(&app);
     try expectProgramStatusReports(
         &app,
-        "\x1b]7501;state=blocked:kind=permission:app=fx:msg=c2hlbGwucnVuIGdpdCBwdXNo\x1b\\",
+        // shell.run git push [1] Yes [2] Yes, and don't ask again for this exact command [3] No
+        "\x1b]7501;state=blocked:kind=permission:app=fx:msg=c2hlbGwucnVuIGdpdCBwdXNoIFsxXSBZZXMgWzJdIFllcywgYW5kIGRvbid0IGFzayBhZ2FpbiBmb3IgdGhpcyBleGFjdCBjb21tYW5kIFszXSBObw==\x1b\\",
     );
 
     app.agent().worker.pending_permission_request = null;
     app.agent().worker.pending_question = true;
     app.agent().question_prompt.question = "Which branch?";
+    app.agent().question_prompt.options = &.{
+        .{ .label = "main" },
+        .{ .label = question_prompt.freeform_option_label, .is_freeform_slot = true },
+    };
+    app.agent().question_prompt.entry_count = 2;
     try app.agent().worker.pushEvent(std.heap.c_allocator, .question_requested);
     try tickNoop(&app);
-    try expectProgramStatusReports(&app, "\x1b]7501;state=blocked:kind=question:app=fx:msg=V2hpY2ggYnJhbmNoPw==\x1b\\");
+    // Q1 of 2: Which branch? [1] main [2] Other (free text)
+    try expectProgramStatusReports(&app, "\x1b]7501;state=blocked:kind=question:app=fx:msg=UTEgb2YgMjogV2hpY2ggYnJhbmNoPyBbMV0gbWFpbiBbMl0gT3RoZXIgKGZyZWUgdGV4dCk=\x1b\\");
 
     app.agent().worker.pending_question = false;
     try tickNoop(&app);
@@ -2572,7 +2790,7 @@ test "core.app_worker_runtime program status follows decision prompts to the tur
     try tickNoop(&app);
     try expectProgramStatusReports(
         &app,
-        "\x1b]7501;state=blocked:kind=permission:app=fx:msg=UmVtZW1iZXIgYWxsb3cgZm9yIHRoaXMgc2F2ZWQgc2Vzc2lvbg==\x1b\\" ++
+        "\x1b]7501;state=blocked:kind=permission:app=fx:msg=UmVtZW1iZXIgYWxsb3cgZm9yIHRoaXMgc2F2ZWQgc2Vzc2lvbiBbMV0gWWVzIFsyXSBZZXMsIGFuZCBkb24ndCBhc2sgYWdhaW4gZm9yIHRoaXMgcmVxdWVzdCBbM10gTm8=\x1b\\" ++
             "\x1b]7501;state=idle:app=fx\x1b\\",
     );
 }
@@ -3005,6 +3223,69 @@ test "core.app_worker_runtime assistant chunk trace is metadata only" {
     try std.testing.expect(std.mem.find(u8, trace, secret) == null);
 }
 
+test "core.app_worker_runtime a failed prompt that closes the /effort menu over a draft redraws the footer and keeps the draft" {
+    const alloc = std.testing.allocator;
+    var app = FakeApp.init(alloc);
+    defer app.deinit();
+    try app.input_runtime.textReplacementState().replace(alloc, "my draft");
+    const levels = [_]types.ReasoningEffort{types.ReasoningEffort.literal("low")};
+    try app.input_runtime.openEffortMenu(alloc, "test/model", .{ .reasoning_efforts = .fromSlice(&levels) }, .auto);
+    try app.input_runtime.textReplacementState().replace(alloc, "l");
+    app.shell.render_requests = .{};
+    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .restore_failed_prompt = @constCast("failed prompt") });
+
+    try tickNoop(&app);
+
+    try std.testing.expect(!app.input_runtime.effort_menu.active);
+    try std.testing.expectEqualStrings("my draft", app.input_runtime.edit_state.input.items);
+    try std.testing.expect(app.shell.render_requests.hasReason(.footer));
+}
+
+test "core.app_worker_runtime a failed prompt over a card's model picker gives the set-aside draft back instead of being dropped" {
+    const alloc = std.testing.allocator;
+    for ([_][]const u8{ "", "my draft" }) |draft| {
+        var app = FakeApp.init(alloc);
+        defer app.deinit();
+        try app.input_runtime.textReplacementState().replace(alloc, draft);
+        app.input_runtime.stashModelPickerDraft();
+        try app.input_runtime.textReplacementState().replace(alloc, "/model ");
+        app.shell.render_requests = .{};
+        try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .restore_failed_prompt = @constCast("failed prompt") });
+
+        try tickNoop(&app);
+
+        try std.testing.expect(app.input_runtime.card_model_picker_draft == null);
+        const expected = if (draft.len == 0) "failed prompt" else draft;
+        try std.testing.expectEqualStrings(expected, app.input_runtime.edit_state.input.items);
+        try std.testing.expect(app.shell.render_requests.hasReason(.footer));
+    }
+}
+
+test "core.app_worker_runtime a failed prompt closes the help and settings menus instead of filling their query" {
+    const alloc = std.testing.allocator;
+    const Menu = enum { help, settings };
+    for ([_]Menu{ .help, .settings }) |menu| {
+        for ([_][]const u8{ "", "mod" }) |query| {
+            var app = FakeApp.init(alloc);
+            defer app.deinit();
+            switch (menu) {
+                .help => app.input_runtime.help_menu.open(),
+                .settings => app.input_runtime.settings_menu.open(),
+            }
+            try app.input_runtime.textReplacementState().replace(alloc, query);
+            app.shell.render_requests = .{};
+            try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .restore_failed_prompt = @constCast("failed prompt") });
+
+            try tickNoop(&app);
+
+            try std.testing.expect(!app.input_runtime.help_menu.active);
+            try std.testing.expect(!app.input_runtime.settings_menu.active);
+            try std.testing.expectEqualStrings("failed prompt", app.input_runtime.edit_state.input.items);
+            try std.testing.expect(app.shell.render_requests.hasReason(.footer));
+        }
+    }
+}
+
 test "core.app_worker_runtime applies turn token input as absolute set" {
     var app = FakeApp.init(std.testing.allocator);
     defer app.deinit();
@@ -3181,6 +3462,24 @@ test "core.app_worker_runtime ticks animation for completed assistant presentati
     app.agent().question_prompt.active = false;
     app.agent().approval_prompt.force_active = true;
     app.shell.render_requests.animation_next_deadline_ms = 1;
+    try tickNoop(&app);
+    try std.testing.expect(!app.shell.render_requests.hasReason(.animation));
+}
+
+test "core.app_worker_runtime keeps frames coming for a footer loading marker while idle, and stops when it goes" {
+    var app = FakeApp.init(std.testing.allocator);
+    defer app.deinit();
+
+    // A server loads in `/mcp`: no turn, no activity row, only the marker.
+    app.shell.loading_marker_active = true;
+    app.shell.render_requests.animation_visible = true;
+    app.shell.render_requests.animation_next_deadline_ms = 1;
+    try tickNoop(&app);
+    try std.testing.expect(app.shell.render_requests.hasReason(.animation));
+
+    // Everything loaded: the next frame showed no marker, so no more frames.
+    app.shell.loading_marker_active = false;
+    app.shell.render_requests = .{ .animation_visible = true, .animation_next_deadline_ms = 1 };
     try tickNoop(&app);
     try std.testing.expect(!app.shell.render_requests.hasReason(.animation));
 }
@@ -3841,7 +4140,8 @@ test "core.app_worker_runtime syncState mirrors approvals without opening a pend
         @as(?u32, 2),
         app.agent().approval_prompt.request.?.file.?.preview.lines[0].old_line,
     );
-    try std.testing.expect(app.agent().approval_prompt.review == &review);
+    try std.testing.expect(app.agent().approval_prompt.review != null);
+    try std.testing.expect(app.agent().approval_prompt.review_source == &review);
     try std.testing.expectEqual(
         app.agent().approval_prompt.request.?.id,
         app.agent().approval_prompt.review_request_id,
@@ -3861,7 +4161,15 @@ test "core.app_worker_runtime syncState mirrors approvals without opening a pend
     app.agent().worker.pending_permission_review = &replacement_review;
     Runtime(FakeApp).syncState(&app, (&app).agent(), NoopBridge.lifecyclePresenter(&app));
 
-    try std.testing.expect(app.agent().approval_prompt.review == &replacement_review);
+    try std.testing.expect(app.agent().approval_prompt.review_source == &replacement_review);
+    const kept = &(app.agent().approval_prompt.review orelse return error.MissingReview);
+    const viewport = try kept.view().viewport(std.testing.allocator, 0, kept.view().rowCount());
+    defer std.testing.allocator.free(viewport.lines);
+    var shows_replacement = false;
+    for (viewport.lines) |line| {
+        shows_replacement = shows_replacement or std.mem.eql(u8, line.text, "after again");
+    }
+    try std.testing.expect(shows_replacement);
     try std.testing.expectEqual(@as(usize, 0), app.approval_screen.document_scroll_rows);
     try std.testing.expect(app.approval_screen.screen_commit == null);
 
@@ -6416,4 +6724,68 @@ test "a flush that fails is logged once, keeps the finished turn, and is not tri
     defer alloc.free(trace);
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, trace, "commit gate flush failed err=BrokenPipe"));
     try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, trace, "commit gate flushes the pacer behind a prompt for held mail"));
+}
+
+test "B1828 U3: restore_failed_prompt closes /usage with empty search and restores prompt" {
+    const alloc = std.testing.allocator;
+    var app = FakeApp.init(alloc);
+    defer app.deinit();
+
+    app.input_runtime.usage_menu.active = true;
+    try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
+
+    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .restore_failed_prompt = @constCast("fix the bug") });
+    try tickNoop(&app);
+
+    try std.testing.expect(!app.input_runtime.usage_menu.active);
+    try std.testing.expectEqualStrings("fix the bug", app.input_runtime.edit_state.input.items);
+}
+
+test "B1828 U4: restore_failed_prompt closes /usage with typed search and restores prompt" {
+    const alloc = std.testing.allocator;
+    var app = FakeApp.init(alloc);
+    defer app.deinit();
+
+    app.input_runtime.usage_menu.active = true;
+    try app.input_runtime.textReplacementState().replace(alloc, "op");
+
+    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .restore_failed_prompt = @constCast("fix the bug") });
+    try tickNoop(&app);
+
+    try std.testing.expect(!app.input_runtime.usage_menu.active);
+    try std.testing.expectEqualStrings("fix the bug", app.input_runtime.edit_state.input.items);
+}
+
+test "B1828 U5: restore_failed_prompt restores stashed draft over /usage and traces composer_occupied" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ root, "restore-trace.log" });
+    defer alloc.free(trace_path);
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "worker,input");
+
+    var app = FakeApp.init(alloc);
+    defer app.deinit();
+
+    try app.input_runtime.textReplacementState().replace(alloc, "keep draft");
+    app.input_runtime.stashUsageDraft();
+    app.input_runtime.usage_menu.active = true;
+    try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
+
+    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .restore_failed_prompt = @constCast("fix the bug") });
+    try tickNoop(&app);
+
+    try std.testing.expect(!app.input_runtime.usage_menu.active);
+    try std.testing.expectEqualStrings("keep draft", app.input_runtime.edit_state.input.items);
+
+    debug_trace.shutdown();
+    var file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), trace_path, .{});
+    defer file.close(io_mod.getIo());
+    const trace = try io_mod.readFileToEnd(alloc, &file, 1024 * 1024);
+    defer alloc.free(trace);
+    try std.testing.expect(std.mem.find(u8, trace, "event=restore_failed_prompt_skipped reason=composer_occupied") != null);
 }

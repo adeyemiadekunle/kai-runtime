@@ -687,7 +687,7 @@ fn hostGeneration(
     mcp_view: ?*const mcp_access.View,
 ) u64 {
     var hash = std.crypto.hash.sha2.Sha256.init(.{});
-    hash.update("fx.subagent.host-authority.v3\x00");
+    hash.update("fx.subagent.host-authority.v4\x00");
     for (tools) |tool| hashString(&hash, tool);
     for (integrations) |integration| hashString(&hash, integration);
     for (rules.rules) |rule| {
@@ -698,6 +698,7 @@ fn hostGeneration(
     for (grants) |grant| {
         hashString(&hash, grant.tool_name);
         hashString(&hash, grant.target_path);
+        hashU64(&hash, grant.shell_epoch);
     }
     hashU64(&hash, permission_state.version);
     hashU64(&hash, permission_state.next_generation);
@@ -908,7 +909,7 @@ test "a session approval lets an asked action run, and never a tool the child la
     const arena = arena_state.allocator();
     const target = "/tmp/workspace/app/page.tsx";
     // The grants a file change's approval offers: the workspace tree.
-    const approved = try permissions.suggestedSessionGrants(arena, "/tmp/workspace", "write_file", target, .path_create_parent);
+    const approved = try permissions.suggestedSessionGrants(arena, "/tmp/workspace", "write_file", target, .path_create_parent, 0);
     const asking = LiveAuthority{
         .generation = 1,
         .root_id = "root",
@@ -956,8 +957,8 @@ test "narrowing an MCP view to a profile's servers leaves it whole when an alloc
     const Narrow = struct {
         fn run(alloc: Allocator, profile: *const profiles.Profile) !void {
             var servers = [_]mcp_access.ServerIdentity{
-                .{ .name = @constCast("github"), .source = .profile, .scope = .profile, .connection_generation = 1, .catalog_generation = 1, .auth_generation = 1 },
-                .{ .name = @constCast("slack"), .source = .profile, .scope = .profile, .connection_generation = 1, .catalog_generation = 1, .auth_generation = 1 },
+                .{ .name = @constCast("github") },
+                .{ .name = @constCast("slack") },
             };
             var tools = [_]mcp_access.ToolIdentity{
                 .{ .name = @constCast("github_issue"), .server_name = @constCast("github") },
@@ -1142,8 +1143,8 @@ test "a subagent's profile narrows its tools, integrations, MCP view, and mode, 
     const Host = struct {
         fn resolve(_: ?*anyopaque, alloc: Allocator, root_id: []const u8) HostResolveError!HostAuthority {
             var servers = [_]mcp_access.ServerIdentity{
-                .{ .name = @constCast("github"), .source = .profile, .scope = .profile, .connection_generation = 1, .catalog_generation = 1, .auth_generation = 1 },
-                .{ .name = @constCast("slack"), .source = .profile, .scope = .profile, .connection_generation = 1, .catalog_generation = 1, .auth_generation = 1 },
+                .{ .name = @constCast("github") },
+                .{ .name = @constCast("slack") },
             };
             var tools = [_]mcp_access.ToolIdentity{
                 .{ .name = @constCast("github_issue"), .server_name = @constCast("github") },
@@ -1232,7 +1233,7 @@ test "a profile that sets tools or MCP servers decides them from fx's own, and o
             var servers: [2]mcp_access.ServerIdentity = undefined;
             var server_tools: [2]mcp_access.ToolIdentity = undefined;
             for (server_names, 0..) |name, index| {
-                servers[index] = .{ .name = @constCast(name), .source = .profile, .scope = .profile, .connection_generation = 1, .catalog_generation = 1, .auth_generation = 1 };
+                servers[index] = .{ .name = @constCast(name) };
                 server_tools[index] = .{ .name = @constCast(if (std.mem.eql(u8, name, "github")) "github_issue" else "slack_post"), .server_name = @constCast(name) };
             }
             const view = mcp_access.View{
@@ -1547,8 +1548,8 @@ const LiveHost = struct {
     fn resolve(raw: ?*anyopaque, alloc: Allocator, root_id: []const u8) HostResolveError!HostAuthority {
         const self: *const LiveHost = @ptrCast(@alignCast(raw.?));
         var servers = [_]mcp_access.ServerIdentity{
-            .{ .name = @constCast("github"), .source = .profile, .scope = .profile, .connection_generation = 1, .catalog_generation = 1, .auth_generation = 1 },
-            .{ .name = @constCast("slack"), .source = .profile, .scope = .profile, .connection_generation = 1, .catalog_generation = 1, .auth_generation = 1 },
+            .{ .name = @constCast("github") },
+            .{ .name = @constCast("slack") },
         };
         var tools = [_]mcp_access.ToolIdentity{
             .{ .name = @constCast("github_issue"), .server_name = @constCast("github") },
@@ -1875,7 +1876,7 @@ test "a child's integrations follow the mode it runs in, not its host's: a deny 
     const Host = struct {
         fn resolve(_: ?*anyopaque, alloc: Allocator, root_id: []const u8) HostResolveError!HostAuthority {
             var servers = [_]mcp_access.ServerIdentity{
-                .{ .name = @constCast("github"), .source = .profile, .scope = .profile, .connection_generation = 1, .catalog_generation = 1, .auth_generation = 1 },
+                .{ .name = @constCast("github") },
             };
             var tools = [_]mcp_access.ToolIdentity{
                 .{ .name = @constCast("github_issue"), .server_name = @constCast("github") },
@@ -1934,4 +1935,15 @@ test "a child's integrations follow the mode it runs in, not its host's: a deny 
     defer in_full.deinit(alloc);
     try std.testing.expectEqual(types.PermissionMode.yolo, in_full.permission_mode);
     try std.testing.expectEqual(@as(usize, 2), in_full.integrations.len);
+}
+
+test "a host generation changes when only a grant's shell epoch changes" {
+    const tools = [_][]const u8{"read_file"};
+    const rules: types.PermissionRuleSet = .{};
+    const state: session_permission_state.State = .{};
+    const made_at_zero = [_]types.PermissionGrant{.{ .tool_name = @constCast("bash"), .target_path = @constCast("npm test"), .shell_epoch = 0 }};
+    const made_at_one = [_]types.PermissionGrant{.{ .tool_name = @constCast("bash"), .target_path = @constCast("npm test"), .shell_epoch = 1 }};
+
+    try std.testing.expect(hostGeneration(&tools, &.{}, rules, &made_at_zero, state, null) !=
+        hostGeneration(&tools, &.{}, rules, &made_at_one, state, null));
 }

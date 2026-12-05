@@ -1,4 +1,5 @@
 const std = @import("std");
+const core_types = @import("../shared/types.zig");
 const tool_dispatch = @import("tool_dispatch.zig");
 const tool_mcp_runtime = @import("tool_mcp_runtime.zig");
 const result_store = @import("../session/result_store.zig");
@@ -17,20 +18,14 @@ pub fn resolve(
     runtime: tool_mcp_runtime.RuntimeCapabilities,
     name: []const u8,
 ) Resolution {
-    if (runtime.context != null and
-        !tool_mcp_runtime.isAdvertisedDynamicToolName(
-            advertised_dynamic_tool_names,
-            name,
-        ))
-    {
-        return .not_selected;
-    }
+    if (runtime.context == null) return .unsupported;
     if (!tool_mcp_runtime.isAdvertisedDynamicToolName(
         advertised_dynamic_tool_names,
         name,
-    ) or runtime.context == null or runtime.call_tool == null) {
-        return .unsupported;
+    )) {
+        return if (core_types.isMcpToolName(name)) .not_selected else .unsupported;
     }
+    if (runtime.call_tool == null) return .unsupported;
     return .{ .registered = dynamicTool(name) };
 }
 
@@ -47,7 +42,7 @@ fn dynamicTool(name: []const u8) tool_dispatch.Tool {
             .description = "Selected dynamic MCP tool.",
         },
         .executor_kind = .mcp_tool,
-        .activity_kind = .command,
+        .activity_kind = .mcp,
         .decode = decode,
         .call = call,
         .reads_only_fn = readsOnly,
@@ -95,13 +90,12 @@ fn call(
         return .{ .failure = try ctx.allocator.dupe(u8, "") };
     } orelse return unsupported(ctx);
     const status = output.status;
-    if (ctx.mcp_call_status_sink) |sink| sink.* = status;
     const images = output.takeImages();
     const body = @constCast(output.takeModelOutput(ctx.allocator));
     if (images.len > 0) return .{ .rich = .{ .text = body, .images = images, .is_error = status != .success } };
     return switch (status) {
         .success => .{ .success = body },
-        .tool_failure, .protocol_failure, .input_required => .{ .failure = body },
+        .tool_failure, .protocol_failure => .{ .failure = body },
     };
 }
 
@@ -119,7 +113,7 @@ fn resultBytes(ctx: tool_dispatch.DispatchContext) usize {
 /// name is the model's, so the result writes it as visible text.
 pub fn unsupportedOutput(alloc: Allocator, name: []const u8, carried_by: ?[]const u8) Allocator.Error![]u8 {
     if (carried_by != null) return alloc.print("{f} is no longer available. Use toolbox search to find current tools.", .{model_context_encoding.scalar(name)});
-    return alloc.print("Unsupported tool: {f}", .{model_context_encoding.scalar(name)});
+    return tool_dispatch.unsupportedToolOutput(alloc, .{}, name);
 }
 
 fn unsupported(
@@ -235,7 +229,22 @@ test "dynamic MCP resolution preserves selected and unselected states" {
 
     try std.testing.expect(resolve(&advertised, runtime, "mcp_other") == .not_selected);
     try std.testing.expect(resolve(&advertised, .{}, "mcp_fs_read") == .unsupported);
+    try std.testing.expect(resolve(&advertised, .{}, "mcp_other") == .unsupported);
+    try std.testing.expect(resolve(&advertised, .{ .context = @ptrCast(&fixture) }, "mcp_fs_read") == .unsupported);
     try std.testing.expect(resolve(&advertised, runtime, "mcp_fs_read") == .registered);
+}
+
+test "non-MCP unknown names resolve to unsupported even with an active MCP context" {
+    var fixture: u8 = 0;
+    const advertised = [_][]const u8{"mcp_fs_read"};
+    const runtime = tool_mcp_runtime.RuntimeCapabilities{
+        .context = @ptrCast(&fixture),
+        .call_tool = callFixture,
+    };
+
+    try std.testing.expect(resolve(&advertised, runtime, "bash") == .unsupported);
+    try std.testing.expect(resolve(&advertised, runtime, "foo") == .unsupported);
+    try std.testing.expect(resolve(&advertised, runtime, "mcp_other") == .not_selected);
 }
 
 test "dynamic MCP descriptor executes through registered dispatch" {
@@ -251,6 +260,12 @@ test "dynamic MCP descriptor executes through registered dispatch" {
     };
     const tools = [_]tool_dispatch.Tool{tool};
     const registry = tool_dispatch.Registry{ .tools = tools[0..] };
+    // A registry that holds the tool and one that does not name the same kind
+    // of call: an MCP tool's.
+    const without_it = tool_dispatch.Registry{ .tools = tools[0..0] };
+    const kind = tool_dispatch.toolActivityKind(registry, "mcp_fs_read");
+    try std.testing.expectEqual(@as(@TypeOf(kind), .mcp), kind);
+    try std.testing.expectEqual(tool_dispatch.toolActivityKind(without_it, "mcp_fs_read"), kind);
     var execution_error: ?anyerror = null;
     const result = try tool_dispatch.dispatchAuthorizedToolCall(.{
         .allocator = std.testing.allocator,

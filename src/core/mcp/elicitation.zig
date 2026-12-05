@@ -1,4 +1,5 @@
 const std = @import("std");
+const mcp = @import("../../mcp/mcp.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const server_json_depth = @import("server_json_depth.zig");
 const json_number = @import("json_number.zig");
@@ -320,119 +321,6 @@ pub const Request = struct {
     }
 };
 
-pub const legacy_url_required_error_code: i64 = -32042;
-
-const UrlRequired = struct {
-    requests: []Request,
-
-    pub fn deinit(self: *UrlRequired, alloc: Allocator) void {
-        for (self.requests) |*request| request.deinit(alloc);
-        alloc.free(self.requests);
-        self.* = undefined;
-    }
-};
-
-pub const LegacyUrlConsent = enum {
-    accepted,
-    declined,
-    cancelled,
-};
-
-pub fn renderLegacyUrlRequiredRequests(
-    alloc: Allocator,
-    required: UrlRequired,
-    limits: Limits,
-) Error![]u8 {
-    return renderLegacyUrlRequiredRequestsFallible(alloc, required, limits) catch |err| switch (err) {
-        error.WriteFailed => error.OutOfMemory,
-        else => |other| other,
-    };
-}
-
-fn renderLegacyUrlRequiredRequestsFallible(
-    alloc: Allocator,
-    required: UrlRequired,
-    limits: Limits,
-) (Error || std.Io.Writer.Error)![]u8 {
-    var out: std.Io.Writer.Allocating = .init(alloc);
-    defer out.deinit();
-    try out.writer.writeByte('{');
-    for (required.requests, 0..) |request, index| {
-        if (index > 0) try out.writer.writeByte(',');
-        try std.json.Stringify.value(request.elicitation_id.?, .{}, &out.writer);
-        try out.writer.writeAll(":{\"method\":\"elicitation/create\",\"params\":");
-        try out.writer.writeAll(request.raw_params_json);
-        try out.writer.writeByte('}');
-        if (out.writer.buffered().len > limits.max_response_bytes) return error.LimitExceeded;
-    }
-    try out.writer.writeByte('}');
-    return out.toOwnedSlice();
-}
-
-/// Parses the `2025-11-25` URL-required error data. Older legacy revisions do
-/// not define this error or URL mode and are rejected before any interaction.
-pub fn parseLegacyUrlRequired(
-    alloc: Allocator,
-    wire: Wire,
-    data_json: []const u8,
-    limits: Limits,
-) Error!UrlRequired {
-    if (wire != .legacy_mcp_2025_11) return error.UnsupportedMode;
-    if (data_json.len > limits.max_response_bytes) return error.LimitExceeded;
-    var parsed = std.json.parseFromSlice(std.json.Value, alloc, data_json, .{
-        .parse_numbers = false,
-    }) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return error.InvalidRequest,
-    };
-    defer parsed.deinit();
-    if (parsed.value != .object) return error.InvalidRequest;
-    const elicitations = parsed.value.object.get("elicitations") orelse
-        return error.InvalidRequest;
-    if (elicitations != .array or elicitations.array.items.len == 0 or
-        elicitations.array.items.len > limits.max_options)
-    {
-        return error.InvalidRequest;
-    }
-
-    const requests = try alloc.alloc(Request, elicitations.array.items.len);
-    var ids: std.StringHashMapUnmanaged(void) = .empty;
-    defer ids.deinit(alloc);
-    var count: usize = 0;
-    errdefer {
-        for (requests[0..count]) |*request| request.deinit(alloc);
-        alloc.free(requests);
-    }
-    for (elicitations.array.items) |value| {
-        if (value != .object) return error.InvalidRequest;
-        const params_json = try stringifyBounded(alloc, value, limits.max_request_bytes);
-        defer alloc.free(params_json);
-        requests[count] = try parseRequest(
-            alloc,
-            .legacy_mcp_2025_11,
-            params_json,
-            limits,
-        );
-        var current_owned = true;
-        errdefer if (current_owned) requests[count].deinit(alloc);
-        if (requests[count].mode != .url) {
-            requests[count].deinit(alloc);
-            current_owned = false;
-            return error.InvalidRequest;
-        }
-        const id = requests[count].elicitation_id.?;
-        if (ids.contains(id)) {
-            requests[count].deinit(alloc);
-            current_owned = false;
-            return error.InvalidRequest;
-        }
-        try ids.put(alloc, id, {});
-        count += 1;
-        current_owned = false;
-    }
-    return .{ .requests = requests };
-}
-
 const AcpProjectionScope = union(enum) {
     session: struct {
         session_id: []const u8,
@@ -684,29 +572,19 @@ fn parseMode(wire: Wire, mode: ?std.json.Value) Mode {
     return .unknown;
 }
 
+/// The host to show for `url`, by the rule the engine shares (`mcp.elicitation_url`): `InvalidUrl` for a URL fx cannot
+/// read, `InsecureUrl` for one it will not open.
 fn classifyUrl(alloc: Allocator, url: []const u8, limits: Limits) Error![]u8 {
-    if (url.len == 0 or url.len > limits.max_string_bytes or
-        !std.mem.eql(u8, url, std.mem.trim(u8, url, " \t\r\n")))
-    {
-        return error.InvalidUrl;
+    if (url.len == 0 or url.len > limits.max_string_bytes) return error.InvalidUrl;
+    switch (mcp.elicitation_url.classify(url)) {
+        .unreadable => return error.InvalidUrl,
+        .unsafe => return error.InsecureUrl,
+        .ok => {},
     }
     const uri = std.Uri.parse(url) catch return error.InvalidUrl;
-    if (uri.host == null or uri.user != null or uri.password != null) return error.InvalidUrl;
-
     var host_buffer: [std.Io.net.HostName.max_len]u8 = undefined;
-    const host = uri.host.?.toRaw(&host_buffer) catch return error.InvalidUrl;
-    if (host.len == 0) return error.InvalidUrl;
-    if (!std.ascii.eqlIgnoreCase(uri.scheme, "https") and !isLoopbackHttp(uri, host)) {
-        return error.InsecureUrl;
-    }
+    const host = mcp.elicitation_url.hostOf(uri, &host_buffer) orelse return error.InvalidUrl;
     return alloc.dupe(u8, host);
-}
-
-fn isLoopbackHttp(uri: std.Uri, host: []const u8) bool {
-    if (!std.ascii.eqlIgnoreCase(uri.scheme, "http")) return false;
-    return std.ascii.eqlIgnoreCase(host, "localhost") or
-        std.mem.eql(u8, host, "127.0.0.1") or
-        std.mem.eql(u8, host, "[::1]");
 }
 
 pub const FormSchema = struct {
@@ -1784,44 +1662,6 @@ test "exact numeric constraints retain large integer and fractional lexemes" {
     try std.testing.expectError(error.InvalidResponse, validateFormContent(alloc, form, not_multiple.value, .{}));
 }
 
-test "2025-11 URL-required errors parse only on their negotiated wire" {
-    const alloc = std.testing.allocator;
-    const data =
-        "{\"elicitations\":[{\"mode\":\"url\",\"message\":\"Authorize\",\"url\":\"https://example.test/connect\",\"elicitationId\":\"url-1\"}]}";
-    var required = try parseLegacyUrlRequired(alloc, .legacy_mcp_2025_11, data, .{});
-    defer required.deinit(alloc);
-    try std.testing.expectEqual(@as(usize, 1), required.requests.len);
-    try std.testing.expectEqualStrings("url-1", required.requests[0].elicitation_id.?);
-    const rendered = try renderLegacyUrlRequiredRequests(alloc, required, .{});
-    defer alloc.free(rendered);
-    try std.testing.expectEqualStrings(
-        "{\"url-1\":{\"method\":\"elicitation/create\",\"params\":{\"mode\":\"url\",\"message\":\"Authorize\",\"url\":\"https://example.test/connect\",\"elicitationId\":\"url-1\"}}}",
-        rendered,
-    );
-    try std.testing.expectError(
-        error.UnsupportedMode,
-        parseLegacyUrlRequired(alloc, .legacy_mcp_2025_06, data, .{}),
-    );
-    try std.testing.expectError(
-        error.InvalidRequest,
-        parseLegacyUrlRequired(
-            alloc,
-            .legacy_mcp_2025_11,
-            "{\"elicitations\":[{\"mode\":\"form\",\"message\":\"No\",\"requestedSchema\":{\"type\":\"object\",\"properties\":{}}}]}",
-            .{},
-        ),
-    );
-    try std.testing.expectError(
-        error.InvalidRequest,
-        parseLegacyUrlRequired(
-            alloc,
-            .legacy_mcp_2025_11,
-            "{\"elicitations\":[{\"mode\":\"url\",\"message\":\"One\",\"url\":\"https://example.test/one\",\"elicitationId\":\"same\"},{\"mode\":\"url\",\"message\":\"Two\",\"url\":\"https://example.test/two\",\"elicitationId\":\"same\"}]}",
-            .{},
-        ),
-    );
-}
-
 test "ambiguous schemas are rejected before interaction" {
     const alloc = std.testing.allocator;
     try std.testing.expectError(
@@ -1953,6 +1793,37 @@ test "URL classification permits secure and loopback URLs only" {
     try std.testing.expectEqualStrings("localhost", loopback);
     try std.testing.expectError(error.InsecureUrl, classifyUrl(alloc, "http://example.test", .{}));
     try std.testing.expectError(error.InvalidUrl, classifyUrl(alloc, "https://user@example.test", .{}));
+}
+
+test "core's URL errors follow the engine's verdict: unsafe is InsecureUrl, unreadable is InvalidUrl, and the host shown is the loopback one" {
+    const alloc = std.testing.allocator;
+    const cases = [_]struct { url: []const u8, want: ?anyerror, host: []const u8 = "" }{
+        .{ .url = "https://example.test/x", .want = null, .host = "example.test" },
+        .{ .url = "http://localhost:1/x", .want = null, .host = "localhost" },
+        .{ .url = "http://127.0.0.1/x", .want = null, .host = "127.0.0.1" },
+        .{ .url = "http://[::1]/x", .want = null, .host = "[::1]" },
+        .{ .url = "http://127.0.0.2/x", .want = error.InsecureUrl },
+        .{ .url = "http://a.localhost/x", .want = error.InsecureUrl },
+        .{ .url = "http://example.test/x", .want = error.InsecureUrl },
+        .{ .url = "ftp://example.test/x", .want = error.InsecureUrl },
+        .{ .url = "http://%6cocalhost/x", .want = error.InsecureUrl },
+        .{ .url = "https://[::1]\xc2\xa0", .want = error.InvalidUrl },
+        .{ .url = "https://u@example.test/x", .want = error.InvalidUrl },
+        .{ .url = "https://example.test/x ", .want = error.InvalidUrl },
+        .{ .url = " https://example.test/x", .want = error.InvalidUrl },
+        .{ .url = "not a url", .want = error.InvalidUrl },
+        .{ .url = "", .want = error.InvalidUrl },
+    };
+    for (cases) |case| {
+        if (case.want) |want| {
+            try std.testing.expectError(want, classifyUrl(alloc, case.url, .{}));
+        } else {
+            const host = try classifyUrl(alloc, case.url, .{});
+            defer alloc.free(host);
+            try std.testing.expectEqualStrings(case.host, host);
+        }
+    }
+    try std.testing.expectError(error.InvalidUrl, classifyUrl(alloc, "https://example.test/x", .{ .max_string_bytes = 8 }));
 }
 
 test "host classification warns for punycode and non-ASCII without I/O" {
@@ -2103,16 +1974,6 @@ fn checkAllocationFailures(alloc: Allocator) !void {
         .{},
     );
     alloc.free(projected);
-
-    var url_required = try parseLegacyUrlRequired(
-        alloc,
-        .legacy_mcp_2025_11,
-        "{\"elicitations\":[{\"mode\":\"url\",\"message\":\"Authorize\",\"url\":\"https://example.test/connect\",\"elicitationId\":\"id\"}]}",
-        .{},
-    );
-    defer url_required.deinit(alloc);
-    const url_requests = try renderLegacyUrlRequiredRequests(alloc, url_required, .{});
-    alloc.free(url_requests);
 }
 
 fn fuzzElicitationJson(_: void, smith: *std.testing.Smith) !void {
@@ -2150,6 +2011,9 @@ test "elicitation request and response parsers stay bounded under fuzzed bytes" 
             "{\"mode\":\"form\",\"requestedSchema\":{}}",
             "{\"action\":\"accept\",\"content\":{}}",
             "{\"mode\":\"url\",\"url\":\"https://example.test\"}",
+            "{\"mode\":\"url\",\"message\":\"m\",\"url\":\"http://127.0.0.2/x\"}",
+            "{\"mode\":\"url\",\"message\":\"m\",\"url\":\"https://example.test/x \"}",
+            "{\"mode\":\"url\",\"message\":\"m\",\"url\":\"ftp://example.test/x\"}",
             "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/elicitation/complete\",\"params\":{\"elicitationId\":\"id\"}}",
         }) ++ @import("fuzz_corpus").mcp_elicitation.*),
     });

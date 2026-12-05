@@ -13,6 +13,7 @@ const oauth_transport = @import("oauth_transport.zig");
 const secret = @import("secret.zig");
 const subscription_logout = @import("subscription_logout.zig");
 const types = @import("../shared/types.zig");
+const ui_terminal = @import("../../ui/terminal/terminal.zig");
 
 const Allocator = std.mem.Allocator;
 const FormBody = oauth.FormBody;
@@ -315,7 +316,7 @@ fn completeSignIn(
 fn saveSignIn(_: ?*anyopaque, alloc: Allocator, completion: login_flow.SignInCompletion) !void {
     const session = switch (completion) {
         .chatgpt => |session| session,
-        .vercel, .grok => return error.InvalidSignInCompletion,
+        .vercel, .grok, .google => return error.InvalidSignInCompletion,
     };
     try chatgpt_session.saveNewSession(alloc, session);
 }
@@ -426,7 +427,8 @@ fn refreshSession(
     session: *chatgpt_session.Session,
 ) !void {
     try mutation.requireWritable();
-    var body: std.Io.Writer.Allocating = .init(alloc);
+    var wiping: secret.Wiping = .init(alloc);
+    var body: std.Io.Writer.Allocating = .init(wiping.allocator());
     defer body.deinit();
     try body.writer.writeAll("{\"client_id\":");
     try std.json.Stringify.value(client_id, .{}, &body.writer);
@@ -543,7 +545,8 @@ fn requestRefreshToken(
     }
     const bytes = response.takeBody();
     defer secret.zeroAndFree(alloc, bytes);
-    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, bytes, .{});
+    var wiping: secret.Wiping = .init(alloc);
+    var parsed = try std.json.parseFromSlice(std.json.Value, wiping.allocator(), bytes, .{});
     defer parsed.deinit();
     if (parsed.value != .object) return error.InvalidChatGptOAuthResponse;
     const object = parsed.value.object;
@@ -598,7 +601,8 @@ fn exchangeAuthorizationCodeForRedirectWithBounds(
     deadline: ?std.Io.Clock.Timestamp,
 ) !TokenSet {
     var form: FormBody = .{};
-    var body: std.Io.Writer.Allocating = .init(alloc);
+    var wiping: secret.Wiping = .init(alloc);
+    var body: std.Io.Writer.Allocating = .init(wiping.allocator());
     defer body.deinit();
     try form.append(&body.writer, "grant_type", "authorization_code");
     try form.append(&body.writer, "client_id", client_id);
@@ -753,7 +757,11 @@ fn queryValueAlloc(alloc: Allocator, query: []const u8, key: []const u8) ![]u8 {
 }
 
 fn writeStdout(text: []const u8) !void {
-    try std.Io.File.stdout().writeStreamingAll(io_mod.getIo(), text);
+    std.Io.File.stdout().writeStreamingAll(io_mod.getIo(), text) catch |err| {
+        if (err == error.BrokenPipe) return error.OutputReaderGone;
+        if (ui_terminal.terminalGone(std.posix.STDOUT_FILENO, err)) return error.TerminalHungUp;
+        return err;
+    };
 }
 
 test "ChatGPT E2E OAuth endpoint overrides accept only loopback HTTP" {
@@ -933,4 +941,41 @@ test "ChatGPT browser callback requires the exact path and state" {
             "expected",
         ),
     );
+}
+
+test "a Codex refresh reply or code exchange gives back no block that still holds a secret" {
+    const testing_allocator = @import("../shared/testing_allocator.zig");
+    const Issuer = struct {
+        reply: []const u8,
+
+        fn execute(raw: ?*anyopaque, alloc: Allocator, _: oauth_transport.Request) !oauth_transport.Response {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            return .{ .disposition = .accepted, .body = try alloc.dupe(u8, self.reply) };
+        }
+    };
+    {
+        var issuer: Issuer = .{ .reply = "{\"access_token\":\"SECRET_MARK_access\",\"refresh_token\":\"SECRET_MARK_refresh\",\"expires_in\":3600}" };
+        var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+        const alloc = scan.allocator();
+        var token = try requestRefreshToken(alloc, .{ .context = &issuer, .execute_fn = Issuer.execute }, "{\"grant_type\":\"refresh_token\"}");
+        token.deinit(alloc);
+        try scan.expectWiped();
+    }
+    {
+        var issuer: Issuer = .{ .reply = "{\"access_token\":\"new-access\",\"refresh_token\":\"new-refresh\",\"expires_in\":3600}" };
+        var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+        const alloc = scan.allocator();
+        var set = try exchangeAuthorizationCodeForRedirectWithBounds(
+            alloc,
+            .{ .context = &issuer, .execute_fn = Issuer.execute },
+            "http://127.0.0.1:1/oauth/token",
+            "SECRET_MARK_code",
+            "SECRET_MARK_verifier",
+            "http://127.0.0.1:1/callback",
+            null,
+            null,
+        );
+        set.deinit(alloc);
+        try scan.expectWiped();
+    }
 }

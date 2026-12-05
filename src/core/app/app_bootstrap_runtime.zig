@@ -16,11 +16,13 @@ const config_runtime = @import("../config/config_runtime.zig");
 const model_provider = @import("../config/model_provider.zig");
 const host = @import("../hosts/host.zig");
 const host_target = @import("../hosts/target.zig");
+const sandbox_policy = @import("../runner/runner.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const record_tape = @import("../workspace/record_tape.zig");
 const statusline_identity = @import("../workspace/statusline_identity.zig");
 const shared_io = @import("../shared/io.zig");
 const mcp_host = @import("../mcp_host/host.zig");
+const hooks_host = @import("../hooks_host/hooks_host.zig");
 const permissions = @import("../permissions/permissions.zig");
 const skill_contract = @import("../skills/skill_contract.zig");
 const skill_runtime = @import("../skills/skill_runtime.zig");
@@ -426,7 +428,7 @@ pub fn Runtime(comptime App: type) type {
                 .metrics = &app.metrics,
                 .terminal_title = deps.terminal_title,
                 .footer_rows = footer_rows,
-                .startup_min_body_rows = ui_render.welcome_message_reserved_rows,
+                .startup_min_body_rows = if (app.requested_resume != null) 0 else ui_render.welcome_message_reserved_rows,
                 .takes_over_screen = launch_overrides.upgrade_relaunch,
                 .default_model = default_model,
                 .default_agent_step_limit = default_agent_step_limit,
@@ -584,6 +586,7 @@ pub fn Runtime(comptime App: type) type {
             app.permission_engine.replaceRules(app.alloc, startup.takePermissionRules());
             app.agent_step_limit = startup.agent_step_limit;
             if (comptime @hasField(App, "max_subagents")) app.max_subagents = startup.max_subagents;
+            if (comptime @hasField(App, "personal_shortcuts")) app.personal_shortcuts.map = startup.personal_shortcuts;
             agent.worker.agent_turn_settings.max_tool_result_bytes = startup.max_tool_result_bytes;
             agent.worker.agent_turn_settings.auto_compact_percent = startup.auto_compact_percent;
             if (comptime @hasField(App, "context_limits")) app.context_limits = startup.context_limits;
@@ -601,11 +604,15 @@ pub fn Runtime(comptime App: type) type {
             // Worker-owned memory uses the C allocator, matching worker deinit.
             try agent.worker.setProviderRouting(std.heap.c_allocator, startup.provider_order, startup.provider_strict);
             app.context_enabled = startup.context_enabled;
+            if (comptime !host_target.is_wasm and @hasField(App, "sandbox_policy")) {
+                if (startup.sandbox_execution) app.sandbox_policy = sandbox_policy.loadForProcess(app.alloc);
+            }
             app.fast_mode = startup.fast_mode;
             app.input_runtime.slash_menu_categories = startup.slash_menu_categories;
             app.shell.collapse_tool_calls = startup.collapse_tool_calls;
             app.shell.file_link_root = app.workspace_root;
             app.auto_upgrade_enabled = startup.auto_upgrade;
+            app.rex_resume_rule_enabled = startup.rex_resume_rule;
             app.upgrader.configure_channel(startup.update_channel);
             agent.effort = startup.effort;
             if (comptime @hasField(App, "instances")) {
@@ -623,6 +630,7 @@ pub fn Runtime(comptime App: type) type {
             if (comptime @hasField(App, "session_title_generation")) {
                 app.session_title_generation = startup.session_title_generation;
                 if (comptime @hasField(App, "cache_warming")) app.cache_warming = startup.cache_warming;
+                if (comptime @hasField(App, "rex_session_rename_enabled")) app.rex_session_rename_enabled = startup.rex_session_rename;
             }
             if (comptime @hasField(App, "workspace_identity")) {
                 app.workspace_identity.enabled = startup.statusline_workspace;
@@ -633,6 +641,16 @@ pub fn Runtime(comptime App: type) type {
                     startup.notification_attention_required,
                     startup.notification_max,
                 );
+            }
+            if (comptime @hasField(App, "user_hooks") and !host_target.is_wasm) {
+                app.user_hooks = hooks_host.Runtime.init(std.heap.c_allocator, .{
+                    .enabled = startup.experimental_hooks,
+                    .home = shared_io.homeDir(),
+                    .workspace_root = app.workspace_root,
+                }) catch |err| blk: {
+                    debug_trace.logf("hooks", "could not start hooks: {s}", .{@errorName(err)});
+                    break :blk null;
+                };
             }
             try deps.initialize_persistence(
                 app,
@@ -772,6 +790,7 @@ const TestCapture = struct {
     alloc: Allocator,
     bootstrap_calls: usize = 0,
     footer_rows: u16 = 0,
+    startup_min_body_rows: u16 = 0,
     default_model: []const u8 = "",
     default_agent_step_limit: usize = 0,
     fx_version: []const u8 = "",
@@ -861,6 +880,7 @@ const TestApp = struct {
     context_enabled: bool = true,
     fast_mode: bool = false,
     auto_upgrade_enabled: bool = true,
+    rex_resume_rule_enabled: bool = true,
     upgrader: auto_upgrade.AutoUpgrade = .{},
     main_agent: struct {
         effort: types.ReasoningEffort = .auto,
@@ -963,6 +983,7 @@ fn bootstrapInteractiveAppForTest(cfg: app_lifecycle.BootstrapConfig) !app_lifec
     const capture = active_capture.?;
     capture.bootstrap_calls += 1;
     capture.footer_rows = cfg.footer_rows;
+    capture.startup_min_body_rows = cfg.startup_min_body_rows;
     capture.default_model = cfg.default_model;
     capture.default_agent_step_limit = cfg.default_agent_step_limit;
     capture.fx_version = cfg.fx_version;
@@ -1535,4 +1556,25 @@ test "app_bootstrap_runtime records a full-only session assembly record" {
     try std.testing.expect(std.mem.find(u8, record, "model: model-x") != null);
     try std.testing.expect(std.mem.find(u8, record, "skills: 0 in catalog") != null);
     try std.testing.expect(std.mem.find(u8, record, "mcp: none") != null);
+}
+
+test "app_bootstrap_runtime reserves welcome rows only for fresh launches" {
+    const alloc = std.testing.allocator;
+    {
+        var capture = TestCapture.init(alloc);
+        var app = TestApp.init(alloc);
+        defer app.deinit();
+
+        try runBootstrapForTest(&app, &capture);
+        try std.testing.expectEqual(ui_render.welcome_message_reserved_rows, capture.startup_min_body_rows);
+    }
+    {
+        var capture = TestCapture.init(alloc);
+        var app = TestApp.init(alloc);
+        defer app.deinit();
+        app.requested_resume = 1;
+
+        try runBootstrapForTest(&app, &capture);
+        try std.testing.expectEqual(@as(u16, 0), capture.startup_min_body_rows);
+    }
 }

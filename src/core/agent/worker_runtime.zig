@@ -11,6 +11,7 @@ const image_attachments = @import("../images/image_attachments.zig");
 const context_contract = @import("../workspace/context_contract.zig");
 const auto_classifier_context = @import("../permissions/auto_classifier_context.zig");
 const permission_request = @import("../permissions/permission_request.zig");
+const permissions = @import("../permissions/permissions.zig");
 const notification_contract = @import("../notifications/notification_contract.zig");
 const session_runtime = @import("../session/session.zig");
 const session_codec = @import("../session/session_codec.zig");
@@ -21,6 +22,8 @@ const command_output_content = @import("../tooling/command_output_content.zig");
 const types = @import("../shared/types.zig");
 const agent_frame = @import("../shared/agent_frame.zig");
 const model_provider = @import("../config/model_provider.zig");
+const runtime_profile = @import("../hosts/runtime_profile.zig");
+const host_target = @import("../hosts/target.zig");
 const assistant_presentation = @import("assistant_presentation.zig");
 const compaction_activity = @import("../output/compaction_activity.zig");
 const text_utils = @import("../shared/text_utils.zig");
@@ -103,6 +106,16 @@ pub const MessageAuthor = types.MessageAuthor;
 pub const SteeringMessage = struct {
     text: []u8,
     author: MessageAuthor = .user,
+    input_id: ?u64 = null,
+};
+
+/// Host persistence callbacks for crash-safe accepted user inputs.
+/// `record_accepted` runs outside `worker_mutex` because the host does I/O; it
+/// returns null on failure so admission fails open (E8).
+pub const AcceptedInputHooks = struct {
+    ctx: *anyopaque,
+    record_accepted: *const fn (ctx: *anyopaque, text: []const u8, images: []const types.ImageAttachment) ?u64,
+    record_withdrawn: *const fn (ctx: *anyopaque, input_id: u64) void,
 };
 
 /// Frees boundary messages and the slice, all from `alloc`.
@@ -124,6 +137,7 @@ pub const SteeringBoundaryResult = union(enum) {
 
 pub const QueuedPrompt = struct {
     turn_id: u64 = 0,
+    input_id: ?u64 = null,
     /// The work id of main's message this prompt brings to a subagent. Its
     /// turn is saved with it, and main finds the answer by it. Owned.
     work_id: ?[]u8 = null,
@@ -422,6 +436,10 @@ pub const StateSnapshot = struct {
     }
 };
 
+/// The file review a pending request shows. `review` is an identity, not a
+/// lifetime: the tool call that built it frees it as soon as the request is
+/// answered, and the answer can come from another thread, so only
+/// `copyPendingReview`, which copies under the worker's lock, may read it.
 pub const PendingPermissionReview = struct {
     request_id: u64,
     review: *const diff_mod.FileReview,
@@ -554,6 +572,7 @@ pub const WorkerEvent = union(enum) {
     notification: notification_contract.Notification,
     question_requested,
     open_model_picker,
+    open_google_api_key_picker,
     semantic_notice: types.SemanticNotice,
     /// One settled model call, which Ctrl+O shows where it happened. Its
     /// strings are owned like the rest of the event.
@@ -595,6 +614,22 @@ pub const HeadSegmentScan = union(enum) {
     settled: bool,
 
     pub const fresh: HeadSegmentScan = .{ .turn = null };
+};
+
+/// The longest model id a wait's pick keeps; a longer one is dropped with a
+/// trace, because a cut model id would name another model.
+pub const continue_model_max_bytes: usize = 256;
+
+/// The provider and model a waiting request continues with, owned by the
+/// worker that received it.
+pub const ContinueSelection = struct {
+    provider: model_provider.ProviderId = .gateway,
+    model_len: usize = 0,
+    model: [continue_model_max_bytes]u8 = undefined,
+
+    pub fn modelText(self: *const ContinueSelection) []const u8 {
+        return self.model[0..self.model_len];
+    }
 };
 
 pub const WorkerRuntime = struct {
@@ -651,6 +686,11 @@ pub const WorkerRuntime = struct {
     /// Set when the user answers a request that waits for them; the request's
     /// recovery reads and clears it (`RequestRecovery.continue_flag`).
     recovery_continue_requested: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    /// The provider and model a view's picker chose for one waiting request,
+    /// handed over under `worker_mutex` so the worker thread never reads the
+    /// view's strings, and taken by that wait's continue only
+    /// (`tests/tla/subagent/ViewWaits.tla` PickForItsWaitOnly).
+    continue_selection: ?ContinueSelection = null,
     /// Set when the sign-in fx opened for a waiting request closes without
     /// a new login; the request's recovery reads and clears it
     /// (`RequestRecovery.sign_in_closed_flag`).
@@ -720,11 +760,19 @@ pub const WorkerRuntime = struct {
     /// Independent of a pending submission's turn-start hold; protects queued
     /// work until a fresh-session scrollback handoff succeeds or is cancelled.
     session_transition_held: bool = false,
+    accepted_input_hooks: ?AcceptedInputHooks = null,
     /// Set on the main loop when an upgrade's restart waits for this agent
     /// (Ctrl+G). The running turn reads it at each step boundary and stops
-    /// there (`Config.yield_flag`), and no other work starts while it is set,
-    /// since fx exits once every turn has stopped.
+    /// there (`Config.yield_flag`), and no other work starts while it is set:
+    /// fx exits once every turn has stopped, unless a second Ctrl+G cancels
+    /// the restart and clears it (`cancelYield`).
     yield_requested: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    /// The main loop let a turn held for the restart return. Guarded by `worker_mutex`.
+    yield_released: bool = false,
+    /// The running turn holds at its step boundary for the restart. Guarded by `worker_mutex`.
+    yield_held: bool = false,
+    /// `requestYield` set `mail_nudged` and no wait took it yet. Guarded by `worker_mutex`.
+    yield_nudged: bool = false,
     next_permission_request_id: u64 = 1,
     pending_permission_response: ?permission_request.OwnedPermissionResponse = null,
     pending_permission_request_shared: ?permission_request.OwnedPermissionRequest = null,
@@ -885,6 +933,7 @@ pub const WorkerRuntime = struct {
         if (self.queued_context_compaction) |task| freeContextCompactionTask(alloc, task);
 
         self.clearActiveToolCallsLocked();
+        self.continue_selection = null;
 
         for (self.worker_events.items) |event| freeWorkerEvent(alloc, event);
         self.worker_events.deinit(alloc);
@@ -1243,6 +1292,21 @@ pub const WorkerRuntime = struct {
         return self.worker_events.items.len > 0;
     }
 
+    /// True when the picker this agent's wait opened still waits for the main
+    /// loop to open it. Safe from any thread. A view does not lend a card in
+    /// the pass before that picker, so the card never flashes under it.
+    pub fn hasPendingModelPicker(self: *WorkerRuntime) bool {
+        self.worker_mutex.lockUncancelable(io_mod.getIo());
+        defer self.worker_mutex.unlock(io_mod.getIo());
+        for (self.worker_events.items) |event| {
+            switch (event) {
+                .open_model_picker => return true,
+                else => {},
+            }
+        }
+        return false;
+    }
+
     pub fn takeEvents(self: *WorkerRuntime) std.ArrayList(WorkerEvent) {
         return self.takeEventBatch().events;
     }
@@ -1441,6 +1505,12 @@ pub const WorkerRuntime = struct {
                 index += 1;
                 continue;
             }
+            if (comptime runtime_profile.host.durable_sessions) {
+                if (self.queued_prompts.items[index].input_id) |input_id| {
+                    // Lock order: worker_mutex before write_mutex; session teardown clears hooks before locking write_mutex.
+                    if (self.accepted_input_hooks) |hooks| hooks.record_withdrawn(hooks.ctx, input_id);
+                }
+            }
             const prompt = self.queued_prompts.orderedRemove(index);
             debug_trace.eventf("worker", "queued_prompt_discarded", .{ .turn_id = prompt.turn_id }, "worker={x} mail={s} remaining={d}", .{ @intFromPtr(self), @tagName(prompt.mail), self.queued_prompts.items.len });
             discardQueuedPrompt(alloc, prompt, &.{});
@@ -1487,6 +1557,8 @@ pub const WorkerRuntime = struct {
         self.worker_mutex.lockUncancelable(io_mod.getIo());
         defer self.worker_mutex.unlock(io_mod.getIo());
         self.mail_nudged = true;
+        // A real nudge: a cancelled restart keeps it.
+        self.yield_nudged = false;
         self.worker_cond.broadcast(io_mod.getIo());
     }
 
@@ -1500,11 +1572,13 @@ pub const WorkerRuntime = struct {
             if (self.worker_stop_requested or self.worker_cancel_requested.load(.seq_cst)) return .stopped;
             if (self.mail_nudged) {
                 self.mail_nudged = false;
+                self.yield_nudged = false;
                 return .nudged;
             }
             self.worker_cond.wait(io_mod.getIo(), &self.worker_mutex) catch return .stopped;
         }
         self.mail_nudged = false;
+        self.yield_nudged = false;
         return .posted;
     }
 
@@ -1518,6 +1592,7 @@ pub const WorkerRuntime = struct {
             if (self.worker_stop_requested or self.worker_cancel_requested.load(.seq_cst)) return .stopped;
             if (self.mail_nudged) {
                 self.mail_nudged = false;
+                self.yield_nudged = false;
                 return .nudged;
             }
             self.worker_cond.waitTimeout(io_mod.getIo(), &self.worker_mutex, timeout) catch |err| return switch (err) {
@@ -1526,6 +1601,7 @@ pub const WorkerRuntime = struct {
             };
         }
         self.mail_nudged = false;
+        self.yield_nudged = false;
         return .posted;
     }
 
@@ -1673,15 +1749,83 @@ pub const WorkerRuntime = struct {
         if (queued.turn_id == 0) queued.turn_id = debug_trace.nextTurnId();
 
         self.worker_mutex.lockUncancelable(io_mod.getIo());
-        defer self.worker_mutex.unlock(io_mod.getIo());
-        if (self.finalization_failure != null) return error.TurnFinalizationDeliveryFailed;
-        if (self.worker_stop_requested) return error.WorkerStopped;
+        if (self.finalization_failure != null) {
+            self.worker_mutex.unlock(io_mod.getIo());
+            return error.TurnFinalizationDeliveryFailed;
+        }
+        if (self.worker_stop_requested) {
+            self.worker_mutex.unlock(io_mod.getIo());
+            return error.WorkerStopped;
+        }
         if (queued.recovery_checkpoint != null and
             !recoveryContinuationAdmission(
                 self.worker_processing,
                 self.queuedWorkCountLocked(),
             ))
         {
+            self.worker_mutex.unlock(io_mod.getIo());
+            return error.RecoveryBusy;
+        }
+        const accepted_hooks: ?AcceptedInputHooks = if (comptime runtime_profile.host.durable_sessions) self.accepted_input_hooks else null;
+        self.worker_mutex.unlock(io_mod.getIo());
+
+        // Record accepted input outside worker_mutex because the host writes to
+        // storage and must not stall UI snapshots (R2.1).
+        if (comptime runtime_profile.host.durable_sessions) {
+            if (queued.input_id == null and
+                queued.author == .user and
+                queued.work_id == null and
+                queued.recovery_checkpoint == null and
+                queued.recovery_resume == null)
+            {
+                if (accepted_hooks) |hooks| {
+                    if (hooks.record_accepted(hooks.ctx, queued.prompt, queued.images)) |input_id| {
+                        queued.input_id = input_id;
+                    } else {
+                        debug_trace.eventf(
+                            "worker",
+                            "accepted_input_unrecorded",
+                            .{ .turn_id = queued.turn_id },
+                            "kind={s} bytes={d} reason=record_failed",
+                            .{ @tagName(queued.author), queued.prompt.len },
+                        );
+                    }
+                } else {
+                    debug_trace.eventf(
+                        "worker",
+                        "accepted_input_unrecorded",
+                        .{ .turn_id = queued.turn_id },
+                        "kind={s} bytes={d} reason=no_hook",
+                        .{ @tagName(queued.author), queued.prompt.len },
+                    );
+                }
+            }
+        }
+
+        self.worker_mutex.lockUncancelable(io_mod.getIo());
+        var locked = true;
+        defer if (locked) self.worker_mutex.unlock(io_mod.getIo());
+        if (self.finalization_failure != null) {
+            self.worker_mutex.unlock(io_mod.getIo());
+            locked = false;
+            withdrawUnadmittedInput(accepted_hooks, queued.input_id);
+            return error.TurnFinalizationDeliveryFailed;
+        }
+        if (self.worker_stop_requested) {
+            self.worker_mutex.unlock(io_mod.getIo());
+            locked = false;
+            withdrawUnadmittedInput(accepted_hooks, queued.input_id);
+            return error.WorkerStopped;
+        }
+        if (queued.recovery_checkpoint != null and
+            !recoveryContinuationAdmission(
+                self.worker_processing,
+                self.queuedWorkCountLocked(),
+            ))
+        {
+            self.worker_mutex.unlock(io_mod.getIo());
+            locked = false;
+            withdrawUnadmittedInput(accepted_hooks, queued.input_id);
             return error.RecoveryBusy;
         }
         queued.agent_settings = self.agent_turn_settings;
@@ -1699,7 +1843,12 @@ pub const WorkerRuntime = struct {
             queued.delivery = .continuation;
             debug_trace.eventf("worker", "steering_behind_waiting", .{ .turn_id = self.active_turn_id }, "queued_turn_id={d} queue_depth={d}", .{ queued.turn_id, self.queuedWorkCountLocked() });
         }
-        try self.enqueuePromptLocked(alloc, queued);
+        self.enqueuePromptLocked(alloc, queued) catch |err| {
+            self.worker_mutex.unlock(io_mod.getIo());
+            locked = false;
+            withdrawUnadmittedInput(accepted_hooks, queued.input_id);
+            return err;
+        };
         if (steer_if_active and self.worker_processing) {
             debug_trace.eventf("worker", "steering_admission", .{ .turn_id = self.active_turn_id }, "queued_turn_id={d} targeted={} plain={} tool_boundary={} compaction_active={} interrupt_model={}", .{ queued.turn_id, queued.delivery.activeTurnId() == self.active_turn_id, sameTurnSteeringEligible(queued), self.hasActiveToolBoundaryLocked(), self.compactionInFlightLocked(), interrupt_after_admission });
         }
@@ -1712,13 +1861,26 @@ pub const WorkerRuntime = struct {
         }
     }
 
-    /// Whether the steering preview shows `prompt` while it waits for the
-    /// running turn. A subagent's report or message joins the turn as
-    /// steering too, but once the turn takes it the transcript shows it as
-    /// that subagent's row (`subagent/reports.zig`), so the preview never
-    /// draws it as a message the user typed.
+    fn withdrawUnadmittedInput(accepted_hooks: ?AcceptedInputHooks, maybe_id: ?u64) void {
+        if (comptime !runtime_profile.host.durable_sessions) return;
+        const input_id = maybe_id orelse return;
+        const hooks = accepted_hooks orelse return;
+        hooks.record_withdrawn(hooks.ctx, input_id);
+    }
+
+    /// Whether the steering preview shows `prompt` while it waits in the queue.
+    /// Every newly submitted user/parent prompt stays visible from admission
+    /// until its turn paints it: as steering while it can join the running
+    /// turn, or queued once it must wait for a turn of its own. Subagent
+    /// reports/messages (`author == .child`), already-presented turns, recovery
+    /// checkpoints, resumed requests (`recovery_resume != null`), and continued
+    /// yielded turns (`continues_yielded_turn`) are omitted so internal notes
+    /// and resumed turns are never shown as fresh user input or painted twice.
     fn previewsAsSteering(prompt: QueuedPrompt) bool {
-        return prompt.delivery.isSteering() and prompt.author != .child;
+        if (prompt.author == .child) return false;
+        if (prompt.user_prompt_already_presented or prompt.recovery_checkpoint != null) return false;
+        if (prompt.recovery_resume != null or prompt.continues_yielded_turn) return false;
+        return true;
     }
 
     /// Whether steering `prompt` moves a running shell command to the
@@ -1943,7 +2105,7 @@ pub const WorkerRuntime = struct {
         }
         for (self.queued_prompts.items) |prompt| {
             if (prompt.delivery.activeTurnId() != turn_id) continue;
-            messages[copied] = .{ .text = try result_alloc.dupe(u8, prompt.prompt), .author = prompt.author };
+            messages[copied] = .{ .text = try result_alloc.dupe(u8, prompt.prompt), .author = prompt.author, .input_id = prompt.input_id };
             copied += 1;
             // Every steer the turn takes gets its card, a parent's too, so the screen shows what the model read.
             const text = try alloc.dupe(u8, prompt.prompt);
@@ -2210,18 +2372,102 @@ pub const WorkerRuntime = struct {
         return true;
     }
 
+    /// How a turn held for an upgrade's restart ends (`holdForRestart`).
+    pub const RestartHoldEnd = enum {
+        /// The restart was cancelled: the turn sends its request.
+        go_on,
+        /// The restart goes ahead, or the worker stops: the turn returns
+        /// `error.TurnYielded`.
+        stop,
+        /// The turn was cancelled, as Esc twice or `/quit` do: it ends cancelled.
+        cancelled,
+    };
+
+    /// What a worker's turn does now, for the restart's wait.
+    const TurnActivity = enum { idle, running, held_for_restart };
+
     /// Asks the running turn to stop at its next step boundary and holds
-    /// every queued work, for an upgrade's restart. There is no release: the
-    /// process exits once every turn has stopped.
+    /// every queued work, for an upgrade's restart. The turn then holds there
+    /// (`holdForRestart`) until the main loop lets it return (`releaseYield`)
+    /// or the restart is cancelled (`cancelYield`).
     pub fn requestYield(self: *WorkerRuntime) void {
         self.worker_mutex.lockUncancelable(io_mod.getIo());
         defer self.worker_mutex.unlock(io_mod.getIo());
         self.yield_requested.store(true, .seq_cst);
+        self.yield_released = false;
         // A turn blocked in the subagent `wait` tool returns, so it reaches
         // its step boundary without waiting for the subagent's report.
-        self.mail_nudged = true;
+        if (!self.mail_nudged) {
+            self.mail_nudged = true;
+            self.yield_nudged = true;
+        }
         self.worker_cond.broadcast(io_mod.getIo());
         debug_trace.logf("worker", "event=yield_requested processing={} queued={d}", .{ self.worker_processing, self.queuedWorkCountLocked() });
+    }
+
+    /// Whether this agent's turn is asked to stop for an upgrade's restart
+    /// (`requestYield`). A wasm host never restarts itself, so its turns
+    /// never are.
+    pub fn stopsForRestart(self: *const WorkerRuntime) bool {
+        if (comptime host_target.is_wasm) return false;
+        return self.yield_requested.load(.seq_cst);
+    }
+
+    /// Lets a turn held for the restart return, so fx can exit for it.
+    pub fn releaseYield(self: *WorkerRuntime) void {
+        self.worker_mutex.lockUncancelable(io_mod.getIo());
+        defer self.worker_mutex.unlock(io_mod.getIo());
+        if (!self.yield_requested.load(.seq_cst)) return;
+        self.yield_released = true;
+        self.worker_cond.broadcast(io_mod.getIo());
+        debug_trace.logf("worker", "event=yield_released held={}", .{self.yield_held});
+    }
+
+    /// Takes back `requestYield` when the restart is cancelled: a held turn
+    /// goes on, queued work flows again, and a nudge the request made that no
+    /// wait took is dropped, so it cannot end a later `wait`.
+    pub fn cancelYield(self: *WorkerRuntime) void {
+        self.worker_mutex.lockUncancelable(io_mod.getIo());
+        defer self.worker_mutex.unlock(io_mod.getIo());
+        if (!self.yield_requested.load(.seq_cst)) return;
+        self.yield_requested.store(false, .seq_cst);
+        self.yield_released = false;
+        if (self.yield_nudged) {
+            self.mail_nudged = false;
+            self.yield_nudged = false;
+        }
+        self.worker_cond.broadcast(io_mod.getIo());
+        debug_trace.logf("worker", "event=yield_cancelled held={} processing={} queued={d}", .{ self.yield_held, self.worker_processing, self.queuedWorkCountLocked() });
+    }
+
+    /// Called on the turn's own thread once it stopped at its step boundary
+    /// for the restart, with its record saved clean and the turn marked
+    /// yielded. Waits until the restart is cancelled, the main loop lets it
+    /// return, the worker stops, or the turn is cancelled. A turn cancel
+    /// wins, so Esc twice ends the turn even after the release
+    /// (`tests/tla/recovery/RestartWait.tla` HeldOnlyWhileRestartWaits).
+    pub fn holdForRestart(self: *WorkerRuntime) RestartHoldEnd {
+        self.worker_mutex.lockUncancelable(io_mod.getIo());
+        defer self.worker_mutex.unlock(io_mod.getIo());
+        self.yield_held = true;
+        // Wakes a thread that waits to see the hold start.
+        self.worker_cond.broadcast(io_mod.getIo());
+        defer self.yield_held = false;
+        debug_trace.logf("worker", "event=turn_held_for_restart turn_id={d}", .{self.active_turn_id});
+        while (true) {
+            if (self.worker_cancel_requested.load(.seq_cst)) return .cancelled;
+            if (!self.yield_requested.load(.seq_cst)) return .go_on;
+            if (self.yield_released or self.worker_stop_requested) return .stop;
+            self.worker_cond.wait(io_mod.getIo(), &self.worker_mutex) catch return .stop;
+        }
+    }
+
+    /// What this worker's turn does now, read under one lock.
+    pub fn turnActivity(self: *WorkerRuntime) TurnActivity {
+        self.worker_mutex.lockUncancelable(io_mod.getIo());
+        defer self.worker_mutex.unlock(io_mod.getIo());
+        if (!self.worker_processing) return .idle;
+        return if (self.yield_held) .held_for_restart else .running;
     }
 
     /// Whether the queued prompt for `turn_id` carries the stale shell
@@ -2394,6 +2640,12 @@ pub const WorkerRuntime = struct {
         var removed: ?QueuedPrompt = null;
         for (self.queued_prompts.items, 0..) |queued, index| {
             if (queued.turn_id != turn_id) continue;
+            if (comptime runtime_profile.host.durable_sessions) {
+                if (queued.input_id) |input_id| {
+                    // Lock order: worker_mutex before write_mutex; session teardown clears hooks before locking write_mutex.
+                    if (self.accepted_input_hooks) |hooks| hooks.record_withdrawn(hooks.ctx, input_id);
+                }
+            }
             removed = self.queued_prompts.orderedRemove(index);
             break;
         }
@@ -2446,6 +2698,13 @@ pub const WorkerRuntime = struct {
         const remove_index = retractable orelse return null;
 
         const text = try alloc.dupe(u8, self.queued_prompts.items[remove_index].prompt);
+        errdefer alloc.free(text);
+        if (comptime runtime_profile.host.durable_sessions) {
+            if (self.queued_prompts.items[remove_index].input_id) |input_id| {
+                // Lock order: worker_mutex before write_mutex; session teardown clears hooks before locking write_mutex.
+                if (self.accepted_input_hooks) |hooks| hooks.record_withdrawn(hooks.ctx, input_id);
+            }
+        }
         const prompt = self.queued_prompts.orderedRemove(remove_index);
         if (self.queued_prompts.items.len == 0) {
             types.freeHistoryTurnSlice(alloc, self.queued_history);
@@ -2638,7 +2897,7 @@ pub const WorkerRuntime = struct {
                 .begin_presented_prompt = queued.turn_id,
             });
         } else if (queued.recovery_checkpoint == null) {
-            const begin_prompt = try types.dupeUserTurn(alloc, .{ .text = queued.prompt, .images = queued.images, .work_id = queued.work_id, .author = queued.author });
+            const begin_prompt = try types.dupeUserTurn(alloc, .{ .text = queued.prompt, .images = queued.images, .work_id = queued.work_id, .author = queued.author, .input_id = queued.input_id });
             errdefer types.freeUserTurn(alloc, begin_prompt);
             if (queued.skill_bindings.len > 0 or queued.skill_display_spans.len > 0) {
                 const skill_bindings = try dupeSkillBindings(alloc, queued.skill_bindings);
@@ -2663,6 +2922,7 @@ pub const WorkerRuntime = struct {
         self.steering_cancel_turn_id = null;
         self.turn_cancel_requested.store(false, .seq_cst);
         self.worker_cancel_requested.store(false, .seq_cst);
+        self.dropContinueSelectionLocked();
         self.worker_processing = true;
         self.began_work = true;
         self.active_turn_id = job.turn_id;
@@ -2912,10 +3172,39 @@ pub const WorkerRuntime = struct {
         };
     }
 
+    /// Returns a copy of the file review the pending request `request_id` waits
+    /// on, which the caller owns and frees with `OwnedReview.deinit`, or null
+    /// when no request with that id still waits for a decision or it has no
+    /// review. The copy is made under `worker_mutex`: the tool call that owns
+    /// the review waits on this worker, so it cannot end and free the review
+    /// while the lock is held (`tests/tla/subagent/TuiParentApproval.tla`
+    /// NoStalePrompt).
+    pub fn copyPendingReview(
+        self: *WorkerRuntime,
+        alloc: std.mem.Allocator,
+        request_id: u64,
+    ) std.mem.Allocator.Error!?diff_mod.OwnedReview {
+        self.worker_mutex.lockUncancelable(io_mod.getIo());
+        defer self.worker_mutex.unlock(io_mod.getIo());
+        if (!self.permissionRequestAwaitingDecisionLocked()) return null;
+        if (self.pending_permission_request_shared.?.id != request_id) return null;
+        const review = self.pending_permission_review orelse return null;
+        return try diff_mod.OwnedReview.init(alloc, review);
+    }
+
     pub fn activeTurnId(self: *WorkerRuntime) u64 {
         self.worker_mutex.lockUncancelable(io_mod.getIo());
         defer self.worker_mutex.unlock(io_mod.getIo());
         return self.active_turn_id;
+    }
+
+    fn pendingFeedbackText(event: WorkerEvent) ?[]const u8 {
+        return switch (event) {
+            .append_user_feedback => |text| text,
+            .begin_prompt => |turn| if (turn.author != .child) turn.text else null,
+            .begin_prompt_with_skill_bindings => |begin| if (begin.prompt.author != .child) begin.prompt.text else null,
+            else => null,
+        };
     }
 
     /// Returns one coherent, allocator-owned steering presentation snapshot.
@@ -2935,7 +3224,7 @@ pub const WorkerRuntime = struct {
         snapshot.pending_feedback = pending: {
             var count: usize = 0;
             for (self.worker_events.items) |event| {
-                if (event == .append_user_feedback) count += 1;
+                if (pendingFeedbackText(event) != null) count += 1;
             }
             if (count == 0) break :pending &.{};
             const feedback = try alloc.alloc([]u8, count);
@@ -2943,8 +3232,8 @@ pub const WorkerRuntime = struct {
             var written: usize = 0;
             errdefer for (feedback[0..written]) |message| alloc.free(message);
             for (self.worker_events.items) |event| {
-                if (event == .append_user_feedback) {
-                    feedback[written] = try alloc.dupe(u8, event.append_user_feedback);
+                if (pendingFeedbackText(event)) |text| {
+                    feedback[written] = try alloc.dupe(u8, text);
                     written += 1;
                 }
             }
@@ -2965,6 +3254,24 @@ pub const WorkerRuntime = struct {
         }
         snapshot.messages = messages;
         return snapshot;
+    }
+
+    pub fn setAcceptedInputHooks(self: *WorkerRuntime, hooks: ?AcceptedInputHooks) void {
+        if (comptime !runtime_profile.host.durable_sessions) return;
+        self.worker_mutex.lockUncancelable(io_mod.getIo());
+        defer self.worker_mutex.unlock(io_mod.getIo());
+        self.accepted_input_hooks = hooks;
+    }
+
+    pub fn countPendingAcceptedUserPrompts(self: *WorkerRuntime) usize {
+        if (comptime !runtime_profile.host.durable_sessions) return 0;
+        self.worker_mutex.lockUncancelable(io_mod.getIo());
+        defer self.worker_mutex.unlock(io_mod.getIo());
+        var count: usize = 0;
+        for (self.queued_prompts.items) |queued| {
+            if (queued.author == .user and queued.input_id != null) count += 1;
+        }
+        return count;
     }
 
     pub fn queuedPromptCount(self: *WorkerRuntime) usize {
@@ -3042,6 +3349,49 @@ pub const WorkerRuntime = struct {
         if (!self.commit_gate) return;
         debug_trace.eventf("worker", "commit_gate_finish_dropped", .{ .turn_id = self.active_turn_id }, "worker={x} count={d} unacknowledged={d} reason=events_discarded", .{ @intFromPtr(self), finishes, self.unacknowledged_finishes });
         self.releaseFinishesLocked(finishes, "events_discarded");
+    }
+
+    /// Hands this worker the provider and model its waiting request continues
+    /// with, as the view's picker chose them, so the worker thread reads its
+    /// own copy rather than the view's strings (`ViewWaits.tla` ModelChosen).
+    pub fn setContinueSelection(self: *WorkerRuntime, provider: model_provider.ProviderId, model: []const u8) void {
+        if (model.len > continue_model_max_bytes) {
+            debug_trace.logf("worker", "continue selection dropped reason=model_too_long bytes={d}", .{model.len});
+            return;
+        }
+        var selection: ContinueSelection = .{ .provider = provider, .model_len = model.len };
+        @memcpy(selection.model[0..model.len], model);
+        self.worker_mutex.lockUncancelable(io_mod.getIo());
+        defer self.worker_mutex.unlock(io_mod.getIo());
+        self.continue_selection = selection;
+    }
+
+    /// Takes the selection set above, for one continue: the worker forgets it,
+    /// so no later request can use it, and gives the caller a copy from
+    /// `alloc` (`tests/tla/subagent/ViewWaits.tla` PickForItsWaitOnly). Null
+    /// when the view chose none.
+    pub fn takeContinueSelection(self: *WorkerRuntime) ?ContinueSelection {
+        self.worker_mutex.lockUncancelable(io_mod.getIo());
+        defer self.worker_mutex.unlock(io_mod.getIo());
+        const selection = self.continue_selection orelse return null;
+        self.continue_selection = null;
+        return selection;
+    }
+
+    /// Drops a selection no continue took, so it can never decide a later
+    /// request. Called as a turn starts: every path that ends a wait without a
+    /// continue, such as a stop, a close or a cancel, ends or leaves the turn,
+    /// and a closed worker is deinit'd (`ViewWaits.tla` PickForItsWaitOnly).
+    fn dropContinueSelectionLocked(self: *WorkerRuntime) void {
+        if (self.continue_selection == null) return;
+        self.continue_selection = null;
+        debug_trace.logf("worker", "continue selection dropped reason=turn_started", .{});
+    }
+
+    /// Whether a request that waits for the person asked to continue and has
+    /// not been read yet.
+    pub fn recoveryContinueRequested(self: *const WorkerRuntime) bool {
+        return self.recovery_continue_requested.load(.seq_cst);
     }
 
     pub fn syncQueuedPromptModel(self: *WorkerRuntime, alloc: std.mem.Allocator, model: []const u8) !void {
@@ -3441,10 +3791,10 @@ pub const WorkerRuntime = struct {
         return preserved;
     }
 
-    pub fn propagateGrant(self: *WorkerRuntime, alloc: std.mem.Allocator, tool_name: []const u8, target_path: []const u8) !void {
+    pub fn propagateGrant(self: *WorkerRuntime, alloc: std.mem.Allocator, tool_name: []const u8, target_path: []const u8, shell_epoch: u64) !void {
         self.worker_mutex.lockUncancelable(io_mod.getIo());
         defer self.worker_mutex.unlock(io_mod.getIo());
-        for (self.queued_prompts.items) |*prompt| try appendGrantToQueuedPrompt(alloc, prompt, tool_name, target_path);
+        for (self.queued_prompts.items) |*prompt| try appendGrantToQueuedPrompt(alloc, prompt, tool_name, target_path, shell_epoch);
     }
 
     pub fn requestPermissionBlocking(
@@ -3953,9 +4303,11 @@ fn dupePendingBatchSnapshot(alloc: std.mem.Allocator, pending: OwnedQuestionBatc
     return .{ .entries = entries_dup, .source = pending.source };
 }
 
-fn appendGrantToQueuedPrompt(alloc: std.mem.Allocator, prompt: *QueuedPrompt, tool_name: []const u8, target_path: []const u8) !void {
-    for (prompt.grants) |grant| {
-        if (std.mem.eql(u8, grant.tool_name, tool_name) and std.mem.eql(u8, grant.target_path, target_path)) return;
+fn appendGrantToQueuedPrompt(alloc: std.mem.Allocator, prompt: *QueuedPrompt, tool_name: []const u8, target_path: []const u8, shell_epoch: u64) !void {
+    for (prompt.grants) |*grant| {
+        if (!std.mem.eql(u8, grant.tool_name, tool_name) or !std.mem.eql(u8, grant.target_path, target_path)) continue;
+        permissions.advanceGrantShellEpoch(grant, shell_epoch);
+        return;
     }
     const tool_name_dup = try alloc.dupe(u8, tool_name);
     errdefer alloc.free(tool_name_dup);
@@ -3965,7 +4317,7 @@ fn appendGrantToQueuedPrompt(alloc: std.mem.Allocator, prompt: *QueuedPrompt, to
     const next = try alloc.alloc(types.PermissionGrant, current.len + 1);
     errdefer alloc.free(next);
     if (current.len > 0) @memmove(next[0..current.len], current);
-    next[current.len] = .{ .tool_name = tool_name_dup, .target_path = target_path_dup };
+    next[current.len] = .{ .tool_name = tool_name_dup, .target_path = target_path_dup, .shell_epoch = shell_epoch };
     alloc.free(current);
     prompt.grants = next;
 }
@@ -3991,7 +4343,23 @@ fn appendHistoryTurnProjection(
         copied += 1;
     }
     next[retained.len] = try types.dupeHistoryTurn(alloc, turn);
+    types.dropSavedExecution(alloc, &next[retained.len]);
     return next;
+}
+
+test "a queued prompt's history keeps a cut turn as the model sees it, without the whole turn only the log saves (D87)" {
+    const alloc = std.testing.allocator;
+    var kept = [_]types.ToolExecutionStep{.{ .assistant = @constCast("kept step") }};
+    var whole = [_]types.ToolExecutionStep{ .{ .assistant = @constCast("folded step") }, .{ .assistant = @constCast("kept step") } };
+    const next = try appendHistoryTurnProjection(alloc, &.{}, .{ .assistant = .{
+        .user = .{ .text = @constCast("two steps") },
+        .assistant = @constCast("done"),
+        .execution = .{ .tool_steps = &kept },
+        .saved_execution = .{ .tool_steps = &whole },
+    } }, 0);
+    defer types.freeHistoryTurnSlice(alloc, next);
+    try std.testing.expectEqual(@as(usize, 1), next[0].assistant.execution.tool_steps.len);
+    try std.testing.expect(next[0].assistant.saved_execution == null);
 }
 
 /// Copies one leftover steered message into `taken`, marking its receipt
@@ -4180,6 +4548,31 @@ test "session transfer preserves active and finished prompt snapshots" {
         try std.Io.Dir.accessAbsolute(std.testing.io, path, .{});
         try std.Io.Dir.deleteFileAbsolute(std.testing.io, path);
     }
+}
+
+test "wait card: the continue selection is taken once, then gone" {
+    const alloc = std.testing.allocator;
+    var runtime = WorkerRuntime{};
+    defer runtime.deinit(alloc);
+    runtime.setContinueSelection(.gateway, "openai/gpt-5-mini");
+
+    const taken = runtime.takeContinueSelection() orelse return error.TestExpectedSelection;
+    try std.testing.expectEqualStrings("openai/gpt-5-mini", taken.modelText());
+    // The pick was for one wait's continue: the next take finds none.
+    try std.testing.expect(runtime.takeContinueSelection() == null);
+}
+
+test "wait card: a continue selection left untaken does not survive into the next turn" {
+    const alloc = std.testing.allocator;
+    var runtime = WorkerRuntime{};
+    defer runtime.deinit(alloc);
+    try runtime.enqueuePrompt(alloc, try makePrompt(alloc, "next task", "openai/gpt-5"));
+    runtime.setContinueSelection(.gateway, "openai/gpt-5-mini");
+
+    // A new turn starts: a choice made for an older wait is gone.
+    const job = (try runtime.tryTakeNextPrompt(alloc)) orelse return error.TestExpectedPrompt;
+    freeQueuedPrompt(alloc, job);
+    try std.testing.expect(runtime.takeContinueSelection() == null);
 }
 
 test "a reader never sees the summary's count fall while the worker writes it" {
@@ -5240,6 +5633,7 @@ pub fn dupeWorkerEvent(alloc: std.mem.Allocator, event: WorkerEvent) !WorkerEven
         .notification => |notification| .{ .notification = notification },
         .question_requested => .question_requested,
         .open_model_picker => .open_model_picker,
+        .open_google_api_key_picker => .open_google_api_key_picker,
         .semantic_notice => |notice| .{ .semantic_notice = try types.dupeSemanticNotice(alloc, notice) },
         .model_call => |record| .{ .model_call = try types.dupeModelCallRecord(alloc, record) },
         .route_recovery_status => |status| .{ .route_recovery_status = status },
@@ -5312,6 +5706,7 @@ pub fn dupeWorkerEvent(alloc: std.mem.Allocator, event: WorkerEvent) !WorkerEven
             break :blk .{ .session_grant = .{
                 .tool_name = tool_name,
                 .target_path = target_path,
+                .shell_epoch = grant.shell_epoch,
             } };
         },
         .error_text => |notice| .{ .error_text = try types.dupeSemanticNotice(alloc, notice) },
@@ -5334,7 +5729,7 @@ pub fn freeWorkerEvent(alloc: std.mem.Allocator, event: WorkerEvent) void {
             owned.deinit(alloc);
         },
         .notification => {},
-        .open_model_picker => {},
+        .open_model_picker, .open_google_api_key_picker => {},
         .semantic_notice => |notice| types.freeSemanticNotice(alloc, notice),
         .model_call => |record| types.freeModelCallRecordStrings(alloc, record),
         .route_recovery_status => {},
@@ -5414,6 +5809,7 @@ pub fn dupeToolLifecycleEvent(
                 .arguments_json = arguments_json,
                 .place_after_current_transcript = started.place_after_current_transcript,
                 .mcp_tool = try dupeMcpToolName(alloc, started.mcp_tool),
+                .command_placement = started.command_placement,
             } };
         },
         .progress => |progress| blk: {
@@ -5512,6 +5908,25 @@ fn freeMcpToolName(alloc: std.mem.Allocator, name: ?types.McpToolName) void {
     alloc.free(@constCast(value.tool));
 }
 
+test "a copied terminal event keeps the notice of its shell result, and a failed copy frees it" {
+    const alloc = std.testing.allocator;
+    const event: types.ToolLifecycleEvent = .{ .terminal = .{
+        .id = .{ .turn_id = 1, .call_id = "shell-1" },
+        .outcome = .{ .kind = .completed, .summary = "Ran uname -s" },
+        .result = "{\"output_delta\":\"Darwin\\n\"}",
+        .result_memory = .{ .notice = "fx: ran on local because of your rule for uname -s*", .command_placement = .remote },
+    } };
+    const copy = try dupeToolLifecycleEvent(alloc, event);
+    defer freeToolLifecycleEvent(alloc, copy);
+    try std.testing.expectEqualStrings("fx: ran on local because of your rule for uname -s*", copy.terminal.result_memory.?.notice.?);
+    try std.testing.expectEqual(@as(?types.CommandPlacement, .remote), copy.terminal.result_memory.?.command_placement);
+    try std.testing.checkAllAllocationFailures(@import("../shared/testing_allocator.zig").no_resize, struct {
+        fn run(a: std.mem.Allocator, value: types.ToolLifecycleEvent) !void {
+            freeToolLifecycleEvent(a, try dupeToolLifecycleEvent(a, value));
+        }
+    }.run, .{event});
+}
+
 test "a copied start event keeps the MCP tool core named for the call" {
     const alloc = std.testing.allocator;
     var server = "my_srv".*;
@@ -5565,18 +5980,26 @@ fn dupeToolResultMemory(
     else
         null;
     errdefer if (preview) |value| alloc.free(value);
+    const notice = if (memory.notice) |value|
+        try alloc.dupe(u8, value)
+    else
+        null;
+    errdefer if (notice) |value| alloc.free(value);
     const command_output_replay = if (memory.command_output_replay) |replay|
         try types.dupeCommandOutputReplay(alloc, replay)
     else
         null;
     errdefer if (command_output_replay) |replay| types.freeCommandOutputReplay(alloc, replay);
     const quiet_crossing: ?types.QuietCrossing = if (memory.quiet_crossing) |crossing|
-        .{ .command = try alloc.dupe(u8, crossing.command), .quiet_ms = crossing.quiet_ms }
+        .{ .command = try alloc.dupe(u8, crossing.command), .quiet_ms = crossing.quiet_ms, .activity = crossing.activity }
     else
         null;
+    errdefer if (quiet_crossing) |crossing| alloc.free(crossing.command);
+    const opened_record = try types.dupeOpenedRecord(alloc, memory.opened_record);
     return .{
         .output_handle = output_handle,
         .preview = preview,
+        .notice = notice,
         .output_bytes = memory.output_bytes,
         .stored_output_bytes = memory.stored_output_bytes,
         .truncated = memory.truncated,
@@ -5586,6 +6009,8 @@ fn dupeToolResultMemory(
         .terminal_action_presentation = memory.terminal_action_presentation,
         .quiet_crossing = quiet_crossing,
         .subagent_started = memory.subagent_started,
+        .opened_record = opened_record,
+        .command_placement = memory.command_placement,
     };
 }
 
@@ -5596,10 +6021,12 @@ fn freeToolResultMemory(
     const value = memory orelse return;
     if (value.output_handle) |handle| alloc.free(@constCast(handle));
     if (value.preview) |preview| alloc.free(@constCast(preview));
+    if (value.notice) |notice| alloc.free(@constCast(notice));
     if (value.command_output_replay) |replay| {
         types.freeCommandOutputReplay(alloc, replay);
     }
     if (value.quiet_crossing) |crossing| alloc.free(@constCast(crossing.command));
+    types.freeOpenedRecord(alloc, value.opened_record);
 }
 
 fn makePrompt(alloc: std.mem.Allocator, text: []const u8, model: []const u8) !QueuedPrompt {
@@ -5628,8 +6055,8 @@ fn makeImagePrompt(alloc: std.mem.Allocator, text: []const u8, model: []const u8
     return prompt;
 }
 
-fn makeGrant(alloc: std.mem.Allocator, tool_name: []const u8, target_path: []const u8) !types.PermissionGrant {
-    return .{ .tool_name = try alloc.dupe(u8, tool_name), .target_path = try alloc.dupe(u8, target_path) };
+fn makeGrant(alloc: std.mem.Allocator, tool_name: []const u8, target_path: []const u8, shell_epoch: u64) !types.PermissionGrant {
+    return .{ .tool_name = try alloc.dupe(u8, tool_name), .target_path = try alloc.dupe(u8, target_path), .shell_epoch = shell_epoch };
 }
 
 test "direct steering applies at the boundary without cancellation and seals before teardown" {
@@ -5714,7 +6141,7 @@ fn makePromptWithGrant(alloc: std.mem.Allocator, text: []const u8, model: []cons
     var prompt = try makePrompt(alloc, text, model);
     errdefer freeQueuedPrompt(alloc, prompt);
     const grants = try alloc.alloc(types.PermissionGrant, 1);
-    grants[0] = try makeGrant(alloc, tool_name, target_path);
+    grants[0] = try makeGrant(alloc, tool_name, target_path, 0);
     alloc.free(prompt.grants);
     prompt.grants = grants;
     return prompt;
@@ -6817,6 +7244,177 @@ test "a rich message behind waiting work keeps a turn of its own" {
     try std.testing.expectEqualStrings("newer with image", rich.prompt);
 }
 
+test "steered prompt stays visible through finishProcessing, next-turn claim, and ordinary fallback" {
+    const alloc = std.testing.allocator;
+    var runtime = WorkerRuntime{};
+    defer runtime.deinit(alloc);
+    try std.testing.expect(runtime.beginDirectProcessing(41));
+
+    try runtime.admitInteractivePrompt(alloc, try makePrompt(alloc, "follow-up", "model"));
+    runtime.finishProcessing();
+
+    // After finishProcessing demotes untaken steering to .continuation, the
+    // snapshot still lists it.
+    {
+        var snapshot = try runtime.snapshotSteeringPresentation(alloc);
+        defer snapshot.deinit(alloc);
+        try std.testing.expectEqual(@as(usize, 1), snapshot.messages.len);
+        try std.testing.expectEqualStrings("follow-up", snapshot.messages[0]);
+        try std.testing.expect(!snapshot.waits_for_boundary);
+    }
+
+    // Once tryTakeNextPrompt moves it from queued_prompts into a pending
+    // begin_prompt worker event, the snapshot still shows it until drained.
+    const next_job = (try runtime.tryTakeNextPrompt(alloc)).?;
+    defer freeQueuedPrompt(alloc, next_job);
+    {
+        var claimed = try runtime.snapshotSteeringPresentation(alloc);
+        defer claimed.deinit(alloc);
+        try std.testing.expectEqual(@as(usize, 0), claimed.messages.len);
+        try std.testing.expectEqual(@as(usize, 1), claimed.pending_feedback.len);
+        try std.testing.expectEqualStrings("follow-up", claimed.pending_feedback[0]);
+    }
+
+    var events = runtime.takeEvents();
+    defer freeEventList(alloc, &events);
+    {
+        var drained = try runtime.snapshotSteeringPresentation(alloc);
+        defer drained.deinit(alloc);
+        try std.testing.expectEqual(@as(usize, 0), drained.pending_feedback.len);
+    }
+
+    // An ordinary user prompt queued behind an explicit cancel stays visible too.
+    runtime.requestInteractiveCancel();
+    try runtime.admitInteractivePrompt(alloc, try makePrompt(alloc, "after-cancel", "model"));
+    try std.testing.expect(runtime.queued_prompts.items[0].delivery == .ordinary);
+    {
+        var ordinary = try runtime.snapshotSteeringPresentation(alloc);
+        defer ordinary.deinit(alloc);
+        try std.testing.expectEqual(@as(usize, 1), ordinary.messages.len);
+        try std.testing.expectEqualStrings("after-cancel", ordinary.messages[0]);
+    }
+    runtime.finishProcessing();
+}
+
+test "snapshotSteeringPresentation hides queued recovery_resume note" {
+    const alloc = std.testing.allocator;
+    var runtime = WorkerRuntime{};
+    defer runtime.deinit(alloc);
+
+    var prompt = try makePrompt(alloc, session_runtime.resumed_request_prompt, "model");
+    prompt.author = .user;
+    prompt.delivery = .ordinary;
+    prompt.recovery_checkpoint = null;
+    prompt.user_prompt_already_presented = false;
+    prompt.recovery_resume = .{};
+    try runtime.enqueuePrompt(alloc, prompt);
+
+    var snapshot = try runtime.snapshotSteeringPresentation(alloc);
+    defer snapshot.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 0), snapshot.messages.len);
+    try std.testing.expect(!snapshot.waits_for_boundary);
+    for (snapshot.messages) |message| {
+        try std.testing.expect(std.mem.find(u8, message, "<session_resumed>") == null);
+    }
+}
+
+test "snapshotSteeringPresentation hides queued continues_yielded_turn prompt" {
+    const alloc = std.testing.allocator;
+    var runtime = WorkerRuntime{};
+    defer runtime.deinit(alloc);
+
+    var prompt = try makePrompt(alloc, "continued-prompt", "model");
+    prompt.author = .user;
+    prompt.delivery = .ordinary;
+    prompt.recovery_checkpoint = null;
+    prompt.user_prompt_already_presented = false;
+    prompt.continues_yielded_turn = true;
+    try runtime.enqueuePrompt(alloc, prompt);
+
+    var snapshot = try runtime.snapshotSteeringPresentation(alloc);
+    defer snapshot.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 0), snapshot.messages.len);
+    try std.testing.expect(!snapshot.waits_for_boundary);
+}
+
+test "previewsAsSteering and pendingFeedbackText cover all exclusion and skill-binding branches" {
+    const base: QueuedPrompt = .{
+        .prompt = @constCast("hello"),
+        .images = &.{},
+        .model = @constCast("model"),
+        .api_key = @constCast("key"),
+        .permission_mode = .auto,
+        .history = &.{},
+        .grants = &.{},
+    };
+    const checkpoint: session_codec.RecoveryCheckpoint = .{
+        .turn_id = 1,
+        .user = .{ .text = @constCast("recover") },
+        .assistant_source = @constCast(""),
+        .cause = .network_interrupted,
+        .action = .retrying_request,
+        .authority = .{ .provider = .gateway, .model = @constCast("model") },
+        .requested_fast_mode = false,
+        .fast_mode = false,
+        .max_provider_attempts = 10,
+        .consumed_provider_attempts = 1,
+    };
+
+    try std.testing.expect(WorkerRuntime.previewsAsSteering(base));
+    var steering = base;
+    steering.delivery = .{ .active_turn = 1 };
+    try std.testing.expect(WorkerRuntime.previewsAsSteering(steering));
+
+    var child = base;
+    child.author = .child;
+    try std.testing.expect(!WorkerRuntime.previewsAsSteering(child));
+
+    var presented = base;
+    presented.user_prompt_already_presented = true;
+    try std.testing.expect(!WorkerRuntime.previewsAsSteering(presented));
+
+    var with_checkpoint = base;
+    with_checkpoint.recovery_checkpoint = checkpoint;
+    try std.testing.expect(!WorkerRuntime.previewsAsSteering(with_checkpoint));
+
+    var with_resume = base;
+    with_resume.recovery_resume = .{};
+    try std.testing.expect(!WorkerRuntime.previewsAsSteering(with_resume));
+
+    var continued = base;
+    continued.continues_yielded_turn = true;
+    try std.testing.expect(!WorkerRuntime.previewsAsSteering(continued));
+
+    try std.testing.expectEqualStrings(
+        "feedback",
+        WorkerRuntime.pendingFeedbackText(.{ .append_user_feedback = @constCast("feedback") }).?,
+    );
+    try std.testing.expectEqualStrings(
+        "user-turn",
+        WorkerRuntime.pendingFeedbackText(.{ .begin_prompt = .{
+            .text = @constCast("user-turn"),
+            .author = .user,
+        } }).?,
+    );
+    try std.testing.expect(WorkerRuntime.pendingFeedbackText(.{ .begin_prompt = .{
+        .text = @constCast("child-turn"),
+        .author = .child,
+    } }) == null);
+    try std.testing.expectEqualStrings(
+        "skill-user-turn",
+        WorkerRuntime.pendingFeedbackText(.{ .begin_prompt_with_skill_bindings = .{
+            .prompt = .{ .text = @constCast("skill-user-turn"), .author = .user },
+            .skill_bindings = &.{},
+            .skill_display_spans = &.{},
+        } }).?,
+    );
+    try std.testing.expect(WorkerRuntime.pendingFeedbackText(.{ .begin_prompt_with_skill_bindings = .{
+        .prompt = .{ .text = @constCast("skill-child-turn"), .author = .child },
+        .skill_bindings = &.{},
+        .skill_display_spans = &.{},
+    } }) == null);
+}
+
 test "a turn takes in only the messages right behind it, so none passes older work" {
     const alloc = std.testing.allocator;
     var runtime = WorkerRuntime{};
@@ -7783,7 +8381,7 @@ test "queue, event, snapshot, sync, history, and grant behavior" {
 
     const grant_source = try alloc.alloc(types.PermissionGrant, 1);
     defer types.freePermissionGrantSlice(alloc, grant_source);
-    grant_source[0] = try makeGrant(alloc, "read_file", "/tmp/a");
+    grant_source[0] = try makeGrant(alloc, "read_file", "/tmp/a", 0);
     try runtime.syncQueuedPromptPermissionState(alloc, grant_source, .{
         .mode = .auto,
     });
@@ -7818,9 +8416,9 @@ test "queue, event, snapshot, sync, history, and grant behavior" {
     try std.testing.expectEqualStrings("summary", runtime.queued_history[1].compacted_summary.summary);
     try std.testing.expectEqual(@as(usize, 0), runtime.queued_prompts.items[0].unversioned_history_count);
 
-    try runtime.propagateGrant(alloc, "read_file", "/tmp/a");
+    try runtime.propagateGrant(alloc, "read_file", "/tmp/a", 0);
     try std.testing.expectEqual(@as(usize, 1), runtime.queued_prompts.items[0].grants.len);
-    try runtime.propagateGrant(alloc, "read_file", "/tmp/b");
+    try runtime.propagateGrant(alloc, "read_file", "/tmp/b", 0);
     try std.testing.expectEqual(@as(usize, 2), runtime.queued_prompts.items[0].grants.len);
 
     runtime.worker_processing = true;
@@ -8035,6 +8633,71 @@ test "permission snapshot keeps the full file review borrowed and request-bound"
     try std.testing.expectEqual(@as(u64, 44), snapshot.pending_permission_review.?.request_id);
     try std.testing.expect(snapshot.pending_permission_review.?.review == &review);
     try std.testing.expectEqual(@as(usize, 7), snapshot.pending_permission_review.?.review.rowCount());
+}
+
+test "worker copies a pending review under its lock" {
+    const alloc = std.testing.allocator;
+    var runtime = WorkerRuntime{};
+    defer runtime.deinit(alloc);
+    var review = try diff_mod.FileReview.init(alloc, "one\ntwo\n", "one\nTWO\n");
+    var review_freed = false;
+    defer if (!review_freed) review.deinit(alloc);
+
+    runtime.worker_processing = true;
+    runtime.pending_permission_waiting = true;
+    runtime.pending_permission_request_shared = try permission_request.OwnedPermissionRequest.dupe(
+        alloc,
+        .{
+            .id = 44,
+            .label = "file_mutation",
+            .file = .{
+                .kind = .write,
+                .intent = .mutation,
+                .preview = .{
+                    .path = "note.txt",
+                    .lines = &.{
+                        .{ .op = .deletion, .old_line = 2, .text = "two" },
+                        .{ .op = .addition, .new_line = 2, .text = "TWO" },
+                    },
+                    .additions = 1,
+                    .deletions = 1,
+                    .truncated = false,
+                },
+                .scope = .workspace_files,
+            },
+        },
+    );
+    runtime.pending_permission_review = &review;
+
+    // A request with another id, waiting or not, has no copy to give.
+    try std.testing.expect(try runtime.copyPendingReview(alloc, 45) == null);
+
+    var copied = (try runtime.copyPendingReview(alloc, 44)).?;
+    defer copied.deinit(alloc);
+    try std.testing.expect(copied.view() != &review);
+    const rows = review.rowCount();
+    try std.testing.expectEqual(rows, copied.view().rowCount());
+    const before = try review.viewport(alloc, 0, rows);
+    defer alloc.free(before.lines);
+    const first_row = try alloc.dupe(u8, before.lines[0].text);
+    defer alloc.free(first_row);
+
+    // The copy keeps the rows after the tool call that built the review frees it.
+    review.deinit(alloc);
+    review_freed = true;
+    const after = try copied.view().viewport(alloc, 0, rows);
+    defer alloc.free(after.lines);
+    try std.testing.expectEqualStrings(first_row, after.lines[0].text);
+
+    // Once the request is answered, it waits on nothing, so it has no copy.
+    try std.testing.expectEqual(
+        PermissionSubmissionResult.accepted,
+        runtime.submitPermissionResponse(
+            44,
+            permission_request.OwnedPermissionResponse.init(alloc, .once, null),
+        ),
+    );
+    try std.testing.expect(try runtime.copyPendingReview(alloc, 44) == null);
 }
 
 test "held turn propagation refreshes queued prompt trusted reviewer context" {
@@ -8516,12 +9179,12 @@ test "prompt take and grant append allocation failures preserve state" {
 
     const original = runtime.queued_prompts.items[0].grants.ptr;
     var failing_grant = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 1 });
-    try std.testing.expectError(error.OutOfMemory, runtime.propagateGrant(failing_grant.allocator(), "write_file", "/tmp/b"));
+    try std.testing.expectError(error.OutOfMemory, runtime.propagateGrant(failing_grant.allocator(), "write_file", "/tmp/b", 0));
     try std.testing.expectEqual(original, runtime.queued_prompts.items[0].grants.ptr);
     try std.testing.expectEqual(@as(usize, 1), runtime.queued_prompts.items[0].grants.len);
 
     var failing_slice = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 2 });
-    try std.testing.expectError(error.OutOfMemory, runtime.propagateGrant(failing_slice.allocator(), "write_file", "/tmp/c"));
+    try std.testing.expectError(error.OutOfMemory, runtime.propagateGrant(failing_slice.allocator(), "write_file", "/tmp/c", 0));
     try std.testing.expectEqual(original, runtime.queued_prompts.items[0].grants.ptr);
     try std.testing.expectEqual(@as(usize, 1), runtime.queued_prompts.items[0].grants.len);
 }
@@ -8592,7 +9255,7 @@ test "clear queued prompts preserves events and discard frees event payloads" {
         .removed_turn_count = 1,
         .compaction_count = 1,
     } } } });
-    freeWorkerEvent(alloc, .{ .session_grant = try makeGrant(alloc, "read_file", "/tmp/a") });
+    freeWorkerEvent(alloc, .{ .session_grant = try makeGrant(alloc, "read_file", "/tmp/a", 0) });
     freeWorkerEvent(alloc, try dupeWorkerEvent(alloc, .{ .error_text = .{
         .topic = "system",
         .tone = .@"error",
@@ -8687,7 +9350,7 @@ test "pushEvent copies session grants into queue allocator" {
     var runtime = WorkerRuntime{};
     defer runtime.deinit(queue_alloc);
 
-    const grant = try makeGrant(source_alloc, "read_file", "/tmp/source.zig");
+    const grant = try makeGrant(source_alloc, "read_file", "/tmp/source.zig", 0);
     const tool_ptr = grant.tool_name.ptr;
     const target_ptr = grant.target_path.ptr;
 
@@ -9940,6 +10603,90 @@ test "a yield request ends a wait for subagent mail" {
     defer runtime.deinit(std.testing.allocator);
     runtime.requestYield();
     try std.testing.expectEqual(WorkerRuntime.PostWake.nudged, runtime.waitForPostOrNudge());
+}
+
+test "a cancelled restart lets the work it held go" {
+    const alloc = std.testing.allocator;
+    var runtime = WorkerRuntime{};
+    defer runtime.deinit(alloc);
+    try runtime.enqueuePrompt(alloc, try makePrompt(alloc, "held", "test/model"));
+    runtime.requestYield();
+    try std.testing.expect((try runtime.tryTakeNextWork(alloc)) == null);
+    runtime.cancelYield();
+    const work = (try runtime.tryTakeNextWork(alloc)).?;
+    defer freeWorkItem(alloc, work);
+    try std.testing.expectEqualStrings("held", work.prompt.prompt);
+}
+
+test "a turn held for the restart goes on once the restart is cancelled" {
+    var runtime = WorkerRuntime{};
+    defer runtime.deinit(std.testing.allocator);
+    runtime.requestYield();
+    runtime.cancelYield();
+    try std.testing.expectEqual(WorkerRuntime.RestartHoldEnd.go_on, runtime.holdForRestart());
+}
+
+test "a turn held for the restart stops once it is released" {
+    var runtime = WorkerRuntime{};
+    defer runtime.deinit(std.testing.allocator);
+    runtime.requestYield();
+    runtime.releaseYield();
+    try std.testing.expectEqual(WorkerRuntime.RestartHoldEnd.stop, runtime.holdForRestart());
+}
+
+test "a held turn that is cancelled ends cancelled even after the release" {
+    var runtime = WorkerRuntime{};
+    defer runtime.deinit(std.testing.allocator);
+    runtime.requestYield();
+    runtime.releaseYield();
+    runtime.requestInteractiveCancel();
+    try std.testing.expectEqual(WorkerRuntime.RestartHoldEnd.cancelled, runtime.holdForRestart());
+}
+
+test "a held turn wakes when the restart is cancelled" {
+    const Holder = struct {
+        fn run(held: *WorkerRuntime, result: *WorkerRuntime.RestartHoldEnd) void {
+            result.* = held.holdForRestart();
+        }
+    };
+    const io = io_mod.getIo();
+    var runtime = WorkerRuntime{};
+    defer runtime.deinit(std.testing.allocator);
+    var result: WorkerRuntime.RestartHoldEnd = .stop;
+    runtime.requestYield();
+    runtime.worker_processing = true;
+    const thread = try std.Thread.spawn(.{}, Holder.run, .{ &runtime, &result });
+
+    // Wait for the hold to start, then cancel the restart while it holds.
+    runtime.worker_mutex.lockUncancelable(io);
+    while (!runtime.yield_held) try runtime.worker_cond.wait(io, &runtime.worker_mutex);
+    runtime.worker_mutex.unlock(io);
+    const held_while_waiting = runtime.turnActivity();
+    runtime.cancelYield();
+    thread.join();
+    const activity_after = runtime.turnActivity();
+    runtime.worker_processing = false;
+
+    try std.testing.expectEqual(WorkerRuntime.TurnActivity.held_for_restart, held_while_waiting);
+    try std.testing.expectEqual(WorkerRuntime.RestartHoldEnd.go_on, result);
+    try std.testing.expectEqual(WorkerRuntime.TurnActivity.running, activity_after);
+}
+
+test "a cancelled restart takes back the nudge it made" {
+    var runtime = WorkerRuntime{};
+    defer runtime.deinit(std.testing.allocator);
+    runtime.requestYield();
+    runtime.cancelYield();
+    try std.testing.expectEqual(@as(?WorkerRuntime.PostWake, null), runtime.waitForPostOrNudgeTimeout(joinedMailBound(1)));
+}
+
+test "a cancelled restart keeps a nudge a subagent made" {
+    var runtime = WorkerRuntime{};
+    defer runtime.deinit(std.testing.allocator);
+    runtime.nudgeWaiter();
+    runtime.requestYield();
+    runtime.cancelYield();
+    try std.testing.expectEqual(@as(?WorkerRuntime.PostWake, .nudged), runtime.waitForPostOrNudgeTimeout(joinedMailBound(1)));
 }
 
 test "a time-bounded put-back hands its segment scan to the next take only" {
@@ -11335,4 +12082,387 @@ test "the commit gate logs a finish the app dropped, with its reason" {
     try std.testing.expect(std.mem.find(u8, trace, "event=commit_gate_finish_dropped") != null);
     try std.testing.expect(std.mem.find(u8, trace, "reason=cancel") != null);
     try std.testing.expect(std.mem.find(u8, trace, "reason=events_discarded") != null);
+}
+
+test "a non-bash approval made again after a shell refresh adds no second queued grant" {
+    const alloc = std.testing.allocator;
+    var prompt = try makePrompt(alloc, "grant", "model");
+    defer freeQueuedPrompt(alloc, prompt);
+
+    try appendGrantToQueuedPrompt(alloc, &prompt, "edit", "/tmp/workspace/a.zig", 0);
+    try appendGrantToQueuedPrompt(alloc, &prompt, "edit", "/tmp/workspace/a.zig", 1);
+
+    try std.testing.expectEqual(@as(usize, 1), prompt.grants.len);
+}
+
+test "a bash approval made again after a shell refresh keeps one queued grant at the new epoch" {
+    const alloc = std.testing.allocator;
+    var prompt = try makePrompt(alloc, "grant", "model");
+    defer freeQueuedPrompt(alloc, prompt);
+
+    try appendGrantToQueuedPrompt(alloc, &prompt, "bash", "git status", 0);
+    try appendGrantToQueuedPrompt(alloc, &prompt, "bash", "git status", 1);
+
+    try std.testing.expectEqual(@as(usize, 1), prompt.grants.len);
+    try std.testing.expectEqual(@as(u64, 1), prompt.grants[0].shell_epoch);
+}
+
+test "a late bash approval from an older shell epoch leaves a queued grant at its epoch" {
+    const alloc = std.testing.allocator;
+    var prompt = try makePrompt(alloc, "grant", "model");
+    defer freeQueuedPrompt(alloc, prompt);
+
+    try appendGrantToQueuedPrompt(alloc, &prompt, "bash", "git status", 1);
+    try appendGrantToQueuedPrompt(alloc, &prompt, "bash", "git status", 0);
+
+    try std.testing.expectEqual(@as(usize, 1), prompt.grants.len);
+    try std.testing.expectEqual(@as(u64, 1), prompt.grants[0].shell_epoch);
+}
+
+test "eb03: record_accepted runs unlocked before prompt enters queue snapshot and carries input_id" {
+    const alloc = std.testing.allocator;
+    const HookState = struct {
+        alloc: std.mem.Allocator,
+        runtime: *WorkerRuntime,
+        next_id: u64 = 100,
+        accept_calls: usize = 0,
+        saw_unlocked: bool = false,
+        saw_absent_from_snapshot: bool = false,
+
+        fn recordAccepted(raw: *anyopaque, text: []const u8, _: []const types.ImageAttachment) ?u64 {
+            _ = text;
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.accept_calls += 1;
+            if (self.runtime.worker_mutex.tryLock()) {
+                self.saw_unlocked = true;
+                self.runtime.worker_mutex.unlock(io_mod.getIo());
+            }
+            var snap = self.runtime.snapshotSteeringPresentation(self.alloc) catch return null;
+            defer snap.deinit(self.alloc);
+            self.saw_absent_from_snapshot = snap.messages.len == 0;
+            self.next_id += 1;
+            return self.next_id;
+        }
+
+        fn recordWithdrawn(_: *anyopaque, _: u64) void {}
+    };
+
+    var runtime = WorkerRuntime{};
+    defer runtime.deinit(alloc);
+    var state = HookState{ .alloc = alloc, .runtime = &runtime };
+    runtime.accepted_input_hooks = .{
+        .ctx = &state,
+        .record_accepted = HookState.recordAccepted,
+        .record_withdrawn = HookState.recordWithdrawn,
+    };
+
+    runtime.worker_processing = true;
+    runtime.active_turn_id = 41;
+    try runtime.pushEvent(alloc, .{ .turn_phase_update = .{
+        .turn_id = 41,
+        .step_id = 7,
+        .phase = .running,
+    } });
+
+    try runtime.admitInteractivePrompt(alloc, try makePrompt(alloc, "steer now", "model"));
+    try std.testing.expectEqual(@as(usize, 1), state.accept_calls);
+    try std.testing.expect(state.saw_unlocked);
+    try std.testing.expect(state.saw_absent_from_snapshot);
+
+    var snap = try runtime.snapshotSteeringPresentation(alloc);
+    defer snap.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 1), snap.messages.len);
+    try std.testing.expectEqualStrings("steer now", snap.messages[0]);
+
+    const boundary = try runtime.takeSteeringBoundary(alloc, 41, .model);
+    const messages = switch (boundary) {
+        .continue_turn => |m| m,
+        else => return error.TestUnexpectedResult,
+    };
+    defer freeSteeringMessages(alloc, messages);
+    try std.testing.expectEqual(@as(usize, 1), messages.len);
+    try std.testing.expectEqual(@as(?u64, 101), messages[0].input_id);
+
+    runtime.finishProcessing();
+    try runtime.enqueuePrompt(alloc, try makePrompt(alloc, "next turn prompt", "model"));
+    try std.testing.expectEqual(@as(usize, 2), state.accept_calls);
+    const work = (try runtime.tryTakeNextWork(alloc)) orelse return error.TestUnexpectedResult;
+    defer freeWorkItem(alloc, work);
+    try std.testing.expectEqual(@as(?u64, 102), work.prompt.input_id);
+}
+
+test "eb03: record_accepted fail-open on null return or unset hook traces kind and size without text" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ root, "eb03-failopen.log" });
+    defer alloc.free(trace_path);
+
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "worker");
+
+    const FailingHook = struct {
+        calls: usize = 0,
+        fn recordAccepted(raw: *anyopaque, _: []const u8, _: []const types.ImageAttachment) ?u64 {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.calls += 1;
+            return null;
+        }
+        fn recordWithdrawn(_: *anyopaque, _: u64) void {}
+    };
+
+    const secret_one = "secret-prompt-alpha";
+    const secret_two = "secret-prompt-beta";
+
+    var runtime = WorkerRuntime{};
+    defer runtime.deinit(alloc);
+    var failing_hook = FailingHook{};
+    runtime.accepted_input_hooks = .{
+        .ctx = &failing_hook,
+        .record_accepted = FailingHook.recordAccepted,
+        .record_withdrawn = FailingHook.recordWithdrawn,
+    };
+
+    try runtime.admitInteractivePrompt(alloc, try makePrompt(alloc, secret_one, "model"));
+    try std.testing.expectEqual(@as(usize, 1), failing_hook.calls);
+    const first = (try runtime.tryTakeNextWork(alloc)) orelse return error.TestUnexpectedResult;
+    defer freeWorkItem(alloc, first);
+    try std.testing.expectEqual(@as(?u64, null), first.prompt.input_id);
+    runtime.finishProcessing();
+
+    runtime.accepted_input_hooks = null;
+    try runtime.enqueuePrompt(alloc, try makePrompt(alloc, secret_two, "model"));
+    const second = (try runtime.tryTakeNextWork(alloc)) orelse return error.TestUnexpectedResult;
+    defer freeWorkItem(alloc, second);
+    try std.testing.expectEqual(@as(?u64, null), second.prompt.input_id);
+
+    debug_trace.shutdown();
+    var file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), trace_path, .{});
+    defer file.close(io_mod.getIo());
+    const trace = try io_mod.readFileToEnd(alloc, &file, 1024 * 1024);
+    defer alloc.free(trace);
+    try std.testing.expect(std.mem.find(u8, trace, "event=accepted_input_unrecorded") != null);
+    try std.testing.expect(std.mem.find(u8, trace, "kind=user") != null);
+    try std.testing.expect(std.mem.find(u8, trace, "bytes=19") != null);
+    try std.testing.expect(std.mem.find(u8, trace, "bytes=18") != null);
+    try std.testing.expect(std.mem.find(u8, trace, secret_one) == null);
+    try std.testing.expect(std.mem.find(u8, trace, secret_two) == null);
+}
+
+test "eb03: child mail, parent steering, work_id task, and recovery resume never call record_accepted" {
+    const alloc = std.testing.allocator;
+    const HookState = struct {
+        calls: usize = 0,
+        fn recordAccepted(raw: *anyopaque, _: []const u8, _: []const types.ImageAttachment) ?u64 {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.calls += 1;
+            return 999;
+        }
+        fn recordWithdrawn(_: *anyopaque, _: u64) void {}
+    };
+    var runtime = WorkerRuntime{};
+    defer runtime.deinit(alloc);
+    var state = HookState{};
+    runtime.accepted_input_hooks = .{
+        .ctx = &state,
+        .record_accepted = HookState.recordAccepted,
+        .record_withdrawn = HookState.recordWithdrawn,
+    };
+
+    var child_prompt = try makePrompt(alloc, "child report", "model");
+    child_prompt.author = .child;
+    child_prompt.mail = .report;
+    try runtime.admitInteractivePrompt(alloc, child_prompt);
+
+    var parent_prompt = try makePrompt(alloc, "parent steer", "model");
+    parent_prompt.author = .parent;
+    try runtime.admitInteractivePrompt(alloc, parent_prompt);
+
+    var work_prompt = try makePrompt(alloc, "subagent task", "model");
+    work_prompt.author = .user;
+    work_prompt.work_id = try alloc.dupe(u8, "work-1");
+    try runtime.enqueuePrompt(alloc, work_prompt);
+
+    try std.testing.expectEqual(@as(usize, 0), state.calls);
+    for (runtime.queued_prompts.items) |queued| {
+        try std.testing.expectEqual(@as(?u64, null), queued.input_id);
+    }
+}
+
+test "eb03: recovery_resume prompt never calls record_accepted and gets no input_id" {
+    const alloc = std.testing.allocator;
+    const HookState = struct {
+        calls: usize = 0,
+        fn recordAccepted(raw: *anyopaque, _: []const u8, _: []const types.ImageAttachment) ?u64 {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.calls += 1;
+            return 999;
+        }
+        fn recordWithdrawn(_: *anyopaque, _: u64) void {}
+    };
+    var runtime = WorkerRuntime{};
+    defer runtime.deinit(alloc);
+    var state = HookState{};
+    runtime.accepted_input_hooks = .{
+        .ctx = &state,
+        .record_accepted = HookState.recordAccepted,
+        .record_withdrawn = HookState.recordWithdrawn,
+    };
+
+    var resume_prompt = try makePrompt(alloc, "Resuming the interrupted request.", "model");
+    resume_prompt.author = .user;
+    resume_prompt.recovery_resume = .{};
+    try runtime.enqueuePrompt(alloc, resume_prompt);
+
+    try std.testing.expectEqual(@as(usize, 0), state.calls);
+    try std.testing.expectEqual(@as(usize, 1), runtime.queued_prompts.items.len);
+    try std.testing.expectEqual(@as(?u64, null), runtime.queued_prompts.items[0].input_id);
+}
+
+test "eb03: record_withdrawn runs before removal on retract and discard paths, and not on session transition or demotion" {
+    const alloc = std.testing.allocator;
+    const HookState = struct {
+        runtime: *WorkerRuntime,
+        next_id: u64 = 0,
+        withdrawn_ids: [8]u64 = @splat(0),
+        withdrawn_count: usize = 0,
+        still_present_at_withdraw: [8]bool = @splat(false),
+
+        fn recordAccepted(raw: *anyopaque, _: []const u8, _: []const types.ImageAttachment) ?u64 {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.next_id += 1;
+            return self.next_id;
+        }
+
+        fn recordWithdrawn(raw: *anyopaque, input_id: u64) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            const idx = self.withdrawn_count;
+            if (idx < self.withdrawn_ids.len) {
+                self.withdrawn_ids[idx] = input_id;
+                var present = false;
+                for (self.runtime.queued_prompts.items) |p| {
+                    if (p.input_id == input_id) present = true;
+                }
+                self.still_present_at_withdraw[idx] = present;
+            }
+            self.withdrawn_count += 1;
+        }
+    };
+
+    var runtime = WorkerRuntime{};
+    defer runtime.deinit(alloc);
+    var state = HookState{ .runtime = &runtime };
+    runtime.accepted_input_hooks = .{
+        .ctx = &state,
+        .record_accepted = HookState.recordAccepted,
+        .record_withdrawn = HookState.recordWithdrawn,
+    };
+
+    // 1. Retract via popQueuedSteerForEdit: record_withdrawn runs before removal.
+    runtime.worker_processing = true;
+    runtime.active_turn_id = 41;
+    try runtime.pushEvent(alloc, .{ .turn_phase_update = .{ .turn_id = 41, .step_id = 7, .phase = .running } });
+    try runtime.admitInteractivePrompt(alloc, try makePrompt(alloc, "retract me", "model"));
+    const retracted = (try runtime.popQueuedSteerForEdit(alloc)).?;
+    alloc.free(retracted);
+    try std.testing.expectEqual(@as(usize, 1), state.withdrawn_count);
+    try std.testing.expectEqual(@as(u64, 1), state.withdrawn_ids[0]);
+    try std.testing.expect(state.still_present_at_withdraw[0]);
+    try std.testing.expectEqual(@as(usize, 0), runtime.queuedPromptCount());
+
+    // 2. Cancel via removeQueuedPrompt: record_withdrawn runs before removal.
+    runtime.finishProcessing();
+    var cancel_prompt = try makePrompt(alloc, "cancel me", "model");
+    cancel_prompt.turn_id = 55;
+    try runtime.enqueuePrompt(alloc, cancel_prompt);
+    try std.testing.expect(runtime.removeQueuedPrompt(alloc, 55, &.{}));
+    try std.testing.expectEqual(@as(usize, 2), state.withdrawn_count);
+    try std.testing.expectEqual(@as(u64, 2), state.withdrawn_ids[1]);
+    try std.testing.expect(state.still_present_at_withdraw[1]);
+    try std.testing.expectEqual(@as(usize, 0), runtime.queuedPromptCount());
+
+    // 3. Discard via discardQueuedWhere: record_withdrawn runs before removal.
+    try runtime.enqueuePrompt(alloc, try makePrompt(alloc, "discard me", "model"));
+    const DropAll = struct {
+        fn decide(_: void, _: usize, _: *const QueuedPrompt) bool {
+            return true;
+        }
+    };
+    try std.testing.expectEqual(@as(usize, 1), runtime.discardQueuedWhere(alloc, {}, DropAll.decide));
+    try std.testing.expectEqual(@as(usize, 3), state.withdrawn_count);
+    try std.testing.expectEqual(@as(u64, 3), state.withdrawn_ids[2]);
+    try std.testing.expect(state.still_present_at_withdraw[2]);
+    try std.testing.expectEqual(@as(usize, 0), runtime.queuedPromptCount());
+
+    // 4. Demotion on finishProcessing keeps prompt in queue and calls nothing.
+    runtime.worker_processing = true;
+    runtime.active_turn_id = 42;
+    try runtime.pushEvent(alloc, .{ .turn_phase_update = .{ .turn_id = 42, .step_id = 1, .phase = .running } });
+    try runtime.admitInteractivePrompt(alloc, try makePrompt(alloc, "demoted prompt", "model"));
+    runtime.finishProcessing();
+    try std.testing.expectEqual(@as(usize, 3), state.withdrawn_count);
+    try std.testing.expectEqual(@as(usize, 1), runtime.queuedPromptCount());
+    try std.testing.expectEqual(@as(?u64, 4), runtime.queued_prompts.items[0].input_id);
+
+    // 5. Session transition clear and clearQueuedPrompts keep records (E13): no withdraw.
+    runtime.clearQueuedPromptsForSessionTransition(alloc, 42, &.{});
+    try std.testing.expectEqual(@as(usize, 3), state.withdrawn_count);
+    try std.testing.expectEqual(@as(usize, 0), runtime.queuedPromptCount());
+
+    try runtime.enqueuePrompt(alloc, try makePrompt(alloc, "switch during idle", "model"));
+    runtime.clearQueuedPrompts(alloc, &.{});
+    try std.testing.expectEqual(@as(usize, 3), state.withdrawn_count);
+    try std.testing.expectEqual(@as(usize, 0), runtime.queuedPromptCount());
+}
+
+test "eb03: admitPrompt OOM rolls back accepted input and popQueuedSteerForEdit OOM does not withdraw" {
+    const alloc = std.testing.allocator;
+    const HookState = struct {
+        next_id: u64 = 200,
+        withdrawn_count: usize = 0,
+        last_withdrawn: u64 = 0,
+
+        fn recordAccepted(raw: *anyopaque, _: []const u8, _: []const types.ImageAttachment) ?u64 {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.next_id += 1;
+            return self.next_id;
+        }
+        fn recordWithdrawn(raw: *anyopaque, input_id: u64) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.withdrawn_count += 1;
+            self.last_withdrawn = input_id;
+        }
+    };
+
+    var runtime = WorkerRuntime{};
+    defer runtime.deinit(alloc);
+    var state = HookState{};
+    runtime.accepted_input_hooks = .{
+        .ctx = &state,
+        .record_accepted = HookState.recordAccepted,
+        .record_withdrawn = HookState.recordWithdrawn,
+    };
+
+    // 1. Failing enqueuePrompt rolls back the accepted id via record_withdrawn.
+    var failing = std.testing.FailingAllocator.init(testing_allocator.no_resize, .{ .fail_index = 0 });
+    const prompt = try makePrompt(alloc, "oom prompt", "model");
+    defer freeQueuedPrompt(alloc, prompt);
+    try std.testing.expectError(error.OutOfMemory, runtime.enqueuePrompt(failing.allocator(), prompt));
+    try std.testing.expectEqual(@as(usize, 1), state.withdrawn_count);
+    try std.testing.expectEqual(@as(u64, 201), state.last_withdrawn);
+    try std.testing.expectEqual(@as(usize, 0), runtime.queuedPromptCount());
+
+    // 2. Failing popQueuedSteerForEdit does not withdraw and leaves prompt queued.
+    runtime.worker_processing = true;
+    runtime.active_turn_id = 41;
+    try runtime.pushEvent(alloc, .{ .turn_phase_update = .{ .turn_id = 41, .step_id = 7, .phase = .running } });
+    try runtime.admitInteractivePrompt(alloc, try makePrompt(alloc, "stay queued", "model"));
+    var retract_fail = std.testing.FailingAllocator.init(testing_allocator.no_resize, .{ .fail_index = 0 });
+    try std.testing.expectError(error.OutOfMemory, runtime.popQueuedSteerForEdit(retract_fail.allocator()));
+    try std.testing.expectEqual(@as(usize, 1), state.withdrawn_count);
+    try std.testing.expectEqual(@as(usize, 1), runtime.queuedPromptCount());
+    try std.testing.expectEqual(@as(?u64, 202), runtime.queued_prompts.items[0].input_id);
 }

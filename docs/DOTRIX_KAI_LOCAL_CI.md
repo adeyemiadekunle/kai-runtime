@@ -219,3 +219,14 @@ Local verification on macOS arm64 with Zig 0.17.1:
 - The PGSO test suite passed (38 tests). The reconciled TypeScript E2E files transpiled, but the full tmux suite was not run locally.
 
 Do not promote or release on these results alone. Hosted Linux and macOS CI, the remaining upstream checkpoints, and Dotrix old-session replay on the eventual published artifact are still gates.
+
+## Second Kai upstream sync checkpoint: `2a906e7dd`
+
+This checkpoint brings the running total to 2,309 upstream ancestry commits integrated, with 4,243 remaining through `0ad557780`. It preserves the fork's CA trust, release isolation, and subagent and session limits. The new host loader applies the existing project-config switch to workspace hook files. User profile hooks remain governed by existing opt-in and trust policy.
+
+Local macOS arm64 verification with Zig 0.17.1:
+
+- `zig build`, Zig formatting, CLI shape, public surface and boundary checks passed.
+- Eight targeted loopback ACP checks over startup, saved sessions, and tool updates passed during the merge. Credential-gated E2E cases were skipped.
+- The hooks CLI regression failed without the host guard and passed with it. All three existing project configuration E2E checks and 38 PGSO tests passed.
+- No live provider request was made. This checkpoint does not qualify as a release build. Complete the remaining upstream sync, hosted Linux and macOS checks, and artifact-level Dotrix compatibility before promotion.
