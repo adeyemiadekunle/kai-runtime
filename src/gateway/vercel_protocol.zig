@@ -1,4 +1,5 @@
 const std = @import("std");
+const text_utils = @import("../core/shared/text_utils.zig");
 const testing_allocator = @import("../core/shared/testing_allocator.zig");
 const stream_provider = @import("../core/agent/stream_provider.zig");
 const image_attachments = @import("../core/images/image_attachments.zig");
@@ -200,11 +201,14 @@ pub fn buildGatewayRequiredToolRequestBodyWithMaxOutputTokens(
     return buildGatewayRequestBodyWithSettings(alloc, tools_json, messages, .{}, "required", max_output_tokens);
 }
 
+/// `follow_up` holds the reviewer's own read turns. They follow the placeholder
+/// results for the pending call, and the whole history must still validate.
 pub fn buildGatewayPendingToolReviewRequestBodyWithMaxOutputTokens(
     alloc: std.mem.Allocator,
     tools_json: []const u8,
     instructions: []const ChatMessage,
     messages: []const ChatMessage,
+    follow_up: []const ChatMessage,
     target_call_id: []const u8,
     options: model_capabilities.ResolvedProviderOptions,
     max_output_tokens: u32,
@@ -223,11 +227,14 @@ pub fn buildGatewayPendingToolReviewRequestBodyWithMaxOutputTokens(
     );
     defer alloc.free(expanded);
 
-    const prompt_len = try std.math.add(usize, instructions.len, expanded.len);
+    const expanded_end = try std.math.add(usize, instructions.len, expanded.len);
+    const prompt_len = try std.math.add(usize, expanded_end, follow_up.len);
     const prompt = try alloc.alloc(ChatMessage, prompt_len);
     defer alloc.free(prompt);
     @memcpy(prompt[0..instructions.len], instructions);
-    @memcpy(prompt[instructions.len..], expanded);
+    @memcpy(prompt[instructions.len..expanded_end], expanded);
+    @memcpy(prompt[expanded_end..], follow_up);
+    try validateToolMessageHistory(alloc, prompt);
 
     return buildGatewayRequestBodyValidated(
         alloc,
@@ -276,6 +283,23 @@ pub fn expandPendingToolReviewMessages(
     try validateToolMessageHistory(alloc, expanded);
     try budget.check();
     return expanded;
+}
+
+/// Returns the review messages without the pending assistant call, after the
+/// checks `expandPendingToolReviewMessages` runs. The result borrows
+/// `messages`. The exact action and its call ID still reach the reviewer as
+/// text in the review instruction.
+pub fn pendingToolReviewContext(
+    alloc: std.mem.Allocator,
+    messages: []const ChatMessage,
+    target_call_id: []const u8,
+    deadline: std.Io.Clock.Timestamp,
+    cancel_flag: *std.atomic.Value(bool),
+) ![]const ChatMessage {
+    const budget = BuildBudget{ .deadline = deadline, .cancel_flag = cancel_flag };
+    try validatePendingToolReviewMessages(alloc, messages, target_call_id, budget);
+    try budget.check();
+    return messages[0 .. messages.len - 1];
 }
 
 fn buildGatewayRequestBodyWithSettings(
@@ -332,7 +356,7 @@ fn writeJoinedLeadingSystem(alloc: std.mem.Allocator, writer: *std.Io.Writer, me
     const joined = try std.mem.join(alloc, "\n\n", parts.items);
     defer alloc.free(joined);
     try writer.writeAll("{\"role\":\"system\",\"content\":");
-    try std.json.Stringify.value(joined, .{}, writer);
+    try text_utils.writeJsonCompact(joined, writer);
     try writer.writeByte('}');
     return end;
 }
@@ -371,6 +395,16 @@ fn buildGatewayRequestBodyValidated(
         const message = messages[i];
         if (budget) |active| try active.check();
         if (i > 0) try out.writer.writeByte(',');
+        // Each turn decided its update once, from saved data, so every
+        // request prints it the same way; a value the model does not list is
+        // left out, as the turn-start decision leaves it out
+        // (`model_capabilities.EffortUpdates.sends`).
+        if (options.effort_updates) |*updates| if (message.effort_update) |*update| {
+            if (updates.sends(update.*)) {
+                try writeEffortUpdate(&out.writer, update);
+                try out.writer.writeByte(',');
+            }
+        };
         if (message.role == .tool) {
             const results = tool_result_prefix(messages[i..]);
             try write_tool_result_group(alloc, &out.writer, results, budget, &ids);
@@ -401,7 +435,7 @@ fn buildGatewayRequestBodyValidated(
     try out.writer.writeAll("],\"tools\":");
     try out.writer.writeAll(tools_json);
     try out.writer.writeAll(",\"toolChoice\":{\"type\":");
-    try std.json.Stringify.value(tool_choice, .{}, &out.writer);
+    try text_utils.writeJsonCompact(tool_choice, &out.writer);
     try out.writer.writeByte('}');
 
     if (response_format) |format| {
@@ -414,13 +448,22 @@ fn buildGatewayRequestBodyValidated(
 
     if (options.reasoning) |*reasoning| {
         try out.writer.writeAll(",\"reasoning\":");
-        try std.json.Stringify.value(reasoning.label(), .{}, &out.writer);
+        try text_utils.writeJsonCompact(reasoning.label(), &out.writer);
     }
     try writeProviderOptions(&out.writer, options);
 
     try out.writer.writeByte('}');
     if (budget) |active| try active.check();
     return try out.toOwnedSlice();
+}
+
+/// An effort change as the AI SDK takes it without touching the cached
+/// prefix: an empty system message with no cache marker, right before the
+/// turn's own message. Two are never adjacent: each precedes a user message.
+fn writeEffortUpdate(writer: *std.Io.Writer, effort: *const types.ReasoningEffort) !void {
+    try writer.writeAll("{\"role\":\"system\",\"content\":\"\",\"providerOptions\":{\"openai\":{\"reasoningEffortUpdate\":");
+    try text_utils.writeJsonCompact(effort.label(), writer);
+    try writer.writeAll("}}}");
 }
 
 /// Returns a new request body with the provider-visible user agent added.
@@ -436,7 +479,7 @@ pub fn withRequestUserAgent(
     errdefer out.deinit();
     try out.writer.writeAll(body[0 .. body.len - 1]);
     try out.writer.writeAll(",\"headers\":{\"user-agent\":");
-    try std.json.Stringify.value(user_agent, .{}, &out.writer);
+    try text_utils.writeJsonCompact(user_agent, &out.writer);
     try out.writer.writeAll("}}");
     return try out.toOwnedSlice();
 }
@@ -450,11 +493,11 @@ fn writeStructuredResponseFormat(
     if (format.schema != .object) return error.InvalidStructuredResponseSchema;
 
     try writer.writeAll(",\"responseFormat\":{\"type\":\"json\",\"name\":");
-    try std.json.Stringify.value(format.name, .{}, writer);
+    try text_utils.writeJsonCompact(format.name, writer);
     try writer.writeAll(",\"description\":");
-    try std.json.Stringify.value(format.description, .{}, writer);
+    try text_utils.writeJsonCompact(format.description, writer);
     try writer.writeAll(",\"schema\":");
-    try std.json.Stringify.value(format.schema, .{}, writer);
+    try text_utils.writeJsonCompact(format.schema, writer);
     try writer.writeByte('}');
 }
 
@@ -522,7 +565,7 @@ pub fn writeProviderOptions(writer: *std.Io.Writer, options: model_capabilities.
             try writer.writeAll(if (options.provider_strict) "\"only\":[" else "\"order\":[");
             for (options.provider_order, 0..) |slug, index| {
                 if (index > 0) try writer.writeByte(',');
-                try std.json.Stringify.value(slug, .{}, writer);
+                try text_utils.writeJsonCompact(slug, writer);
             }
             try writer.writeByte(']');
         }
@@ -783,7 +826,7 @@ fn write_tool_image_user_message(writer: *std.Io.Writer, results: []const ChatMe
     }
     if (!has_images) return;
     try writer.writeAll(",{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":");
-    try std.json.Stringify.value(tool_image_followup_text, .{}, writer);
+    try text_utils.writeJsonCompact(tool_image_followup_text, writer);
     try writer.writeByte('}');
     for (results) |result| {
         // Mirror the tool-result gate: images from permission-denied results
@@ -794,9 +837,9 @@ fn write_tool_image_user_message(writer: *std.Io.Writer, results: []const ChatMe
         for (memory.tool_images) |image| {
             if (budget) |active| try active.check();
             try writer.writeAll(",{\"type\":\"file\",\"mediaType\":");
-            try std.json.Stringify.value(image.mime_type, .{}, writer);
+            try text_utils.writeJsonCompact(image.mime_type, writer);
             try writer.writeAll(",\"data\":{\"type\":\"data\",\"data\":");
-            try std.json.Stringify.value(image.data, .{}, writer);
+            try text_utils.writeJsonCompact(image.data, writer);
             try writer.writeAll("}}");
         }
     }
@@ -805,9 +848,9 @@ fn write_tool_image_user_message(writer: *std.Io.Writer, results: []const ChatMe
 
 fn write_tool_result_part(scratch_alloc: std.mem.Allocator, writer: *std.Io.Writer, message: ChatMessage, ids: *const tool_call_ids.Projection) !void {
     try writer.writeAll("{\"type\":\"tool-result\",\"toolCallId\":");
-    try std.json.Stringify.value(ids.resolve(message.tool_call_id orelse ""), .{}, writer);
+    try text_utils.writeJsonCompact(ids.resolve(message.tool_call_id orelse ""), writer);
     try writer.writeAll(",\"toolName\":");
-    try std.json.Stringify.value(message.tool_name orelse "unknown", .{}, writer);
+    try text_utils.writeJsonCompact(message.tool_name orelse "unknown", writer);
     const content = message.content orelse "";
     const failed = if (message.tool_result_status) |status|
         status == .failure
@@ -824,7 +867,7 @@ fn write_tool_result_part(scratch_alloc: std.mem.Allocator, writer: *std.Io.Writ
         const text = if (failed) try scratch_alloc.print("Tool error: {s}", .{content}) else content;
         defer if (failed) scratch_alloc.free(text);
         try writer.writeAll("{\"type\":\"text\",\"text\":");
-        try std.json.Stringify.value(text, .{}, writer);
+        try text_utils.writeJsonCompact(text, writer);
         try writer.writeAll("}]}}");
         return;
     }
@@ -835,7 +878,7 @@ fn write_tool_result_part(scratch_alloc: std.mem.Allocator, writer: *std.Io.Writ
     } else {
         try writer.writeAll(",\"output\":{\"type\":\"text\",\"value\":");
     }
-    try std.json.Stringify.value(content, .{}, writer);
+    try text_utils.writeJsonCompact(content, writer);
     try writer.writeAll("}}");
 }
 
@@ -849,7 +892,7 @@ fn writeChatMessageJsonInner(
     cache_markers: model_capabilities.CacheMarkers,
 ) !void {
     try writer.writeAll("{\"role\":");
-    try std.json.Stringify.value(roleName(message.role), .{}, writer);
+    try text_utils.writeJsonCompact(roleName(message.role), writer);
 
     if (message.role == .assistant) if (message.provider_replay) |replay| {
         try writeReplayContent(scratch_alloc, writer, message, replay, ids, budget);
@@ -861,7 +904,7 @@ fn writeChatMessageJsonInner(
         .system => {
             try writer.writeAll(",\"content\":");
             if (message.content) |content| {
-                try std.json.Stringify.value(content, .{}, writer);
+                try text_utils.writeJsonCompact(content, writer);
             } else {
                 try writer.writeAll("\"\"");
             }
@@ -878,7 +921,7 @@ fn writeChatMessageJsonInner(
             if (message.content) |content| {
                 if (content.len > 0) {
                     try writer.writeAll("{\"type\":\"text\",\"text\":");
-                    try std.json.Stringify.value(content, .{}, writer);
+                    try text_utils.writeJsonCompact(content, writer);
                     try writer.writeByte('}');
                     wrote_part = true;
                 }
@@ -923,7 +966,7 @@ fn writeChatMessageJsonInner(
             if (message.content) |content| {
                 if (content.len > 0) {
                     try writer.writeAll("{\"type\":\"text\",\"text\":");
-                    try std.json.Stringify.value(content, .{}, writer);
+                    try text_utils.writeJsonCompact(content, writer);
                     try writer.writeByte('}');
                     wrote_part = true;
                 }
@@ -947,9 +990,9 @@ fn writeChatMessageJsonInner(
 
 fn writeToolCallPart(writer: *std.Io.Writer, call: ToolCall, metadata: ?std.json.Value, ids: *const tool_call_ids.Projection) !void {
     try writer.writeAll("{\"type\":\"tool-call\",\"toolCallId\":");
-    try std.json.Stringify.value(ids.resolve(call.id), .{}, writer);
+    try text_utils.writeJsonCompact(ids.resolve(call.id), writer);
     try writer.writeAll(",\"toolName\":");
-    try std.json.Stringify.value(call.name, .{}, writer);
+    try text_utils.writeJsonCompact(call.name, writer);
     try writer.writeAll(",\"input\":");
     try writer.writeAll(call.arguments_json);
     try writeReplayMetadata(writer, metadata);
@@ -961,7 +1004,7 @@ fn writeReplayMetadata(writer: *std.Io.Writer, metadata: ?std.json.Value) !void 
     if (value != .object) return error.InvalidProviderState;
     for (value.object.values()) |options| if (options != .object) return error.InvalidProviderState;
     try writer.writeAll(",\"providerOptions\":");
-    try std.json.Stringify.value(value, .{}, writer);
+    try text_utils.writeJsonCompact(value, writer);
 }
 
 /// Borrows unchanged replay, otherwise uses the caller's request arena. Selects
@@ -1001,7 +1044,7 @@ pub fn selectReplayParts(
     if (selected.items.len == parsed.value.array.items.len) return source;
     var out: std.Io.Writer.Allocating = .init(arena);
     errdefer out.deinit();
-    try std.json.Stringify.value(selected.items, .{}, &out.writer);
+    try text_utils.writeJsonCompact(selected.items, &out.writer);
     return .{ .source = source.source, .parts_json = try out.toOwnedSlice() };
 }
 
@@ -1082,6 +1125,10 @@ test "a provider compaction block fx accepts goes back whole on fuzzed parts" {
             "\xff{",
         }) ++ @import("fuzz_corpus").provider_compaction_block.*),
     });
+}
+
+test "every saved input of the provider_compaction_block fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").provider_compaction_block);
 }
 
 /// A reply fx takes for a block goes back to its provider as that block,
@@ -1183,7 +1230,7 @@ fn writeReplayContent(
             const text_value = part.object.get("text") orelse return error.InvalidProviderState;
             if (text_value != .string) return error.InvalidProviderState;
             try writer.writeAll("{\"type\":\"reasoning\",\"text\":");
-            try std.json.Stringify.value(text_value.string, .{}, writer);
+            try text_utils.writeJsonCompact(text_value.string, writer);
             try writeReplayMetadata(writer, metadata);
             try writer.writeByte('}');
         } else if (std.mem.eql(u8, kind.string, "text")) {
@@ -1196,7 +1243,7 @@ fn writeReplayContent(
             if (offset != text_end and !separatesReplayText(content, text_end, offset)) return error.InvalidProviderState;
             text_end = offset + length;
             try writer.writeAll("{\"type\":\"text\",\"text\":");
-            try std.json.Stringify.value(content[offset..text_end], .{}, writer);
+            try text_utils.writeJsonCompact(content[offset..text_end], writer);
             try writeReplayMetadata(writer, metadata);
             try writer.writeByte('}');
         } else if (std.mem.eql(u8, kind.string, "custom")) {
@@ -1205,7 +1252,7 @@ fn writeReplayContent(
             const custom_kind = part.object.get("kind") orelse return error.InvalidProviderState;
             if (custom_kind != .string or metadata == null) return error.InvalidProviderState;
             try writer.writeAll("{\"type\":\"custom\",\"kind\":");
-            try std.json.Stringify.value(custom_kind.string, .{}, writer);
+            try text_utils.writeJsonCompact(custom_kind.string, writer);
             try writeReplayMetadata(writer, metadata);
             try writer.writeByte('}');
         } else if (std.mem.eql(u8, kind.string, "tool-call")) {
@@ -1221,7 +1268,7 @@ fn writeReplayContent(
     if (text_end < content.len) {
         if (wrote_part) try writer.writeByte(',');
         try writer.writeAll("{\"type\":\"text\",\"text\":");
-        try std.json.Stringify.value(content[text_end..], .{}, writer);
+        try text_utils.writeJsonCompact(content[text_end..], writer);
         try writer.writeByte('}');
         wrote_part = true;
     }
@@ -1806,6 +1853,90 @@ test "buildGatewayRequestBodyWithOptions sends max effort unchanged" {
     try std.testing.expectEqualStrings("max", parsed.value.object.get("reasoning").?.string);
 }
 
+/// `body` with an effort update for `label` right before the user message
+/// whose text is `user_text`. Caller owns the result.
+fn withEffortUpdateBefore(alloc: std.mem.Allocator, body: []const u8, user_text: []const u8, label: []const u8) ![]u8 {
+    const user = try alloc.print("{{\"role\":\"user\",\"content\":[{{\"type\":\"text\",\"text\":\"{s}\"", .{user_text});
+    defer alloc.free(user);
+    const at = std.mem.find(u8, body, user) orelse return error.TestUnexpectedResult;
+    const update = try alloc.print("{{\"role\":\"system\",\"content\":\"\",\"providerOptions\":{{\"openai\":{{\"reasoningEffortUpdate\":\"{s}\"}}}}}},", .{label});
+    defer alloc.free(update);
+    return std.mem.concat(alloc, u8, &.{ body[0..at], update, body[at..] });
+}
+
+test "a request prints each turn's saved update right before its message, and nothing else moves" {
+    const alloc = std.testing.allocator;
+    const effort = types.ReasoningEffort.literal;
+    const listed = [_]types.ReasoningEffort{ effort("low"), effort("medium"), effort("high"), effort("xhigh") };
+    // Turns 2 and 4 saved an update; turns 1 and 3 saved none.
+    const messages = [_]ChatMessage{
+        .{ .role = .system, .content = "instructions", .cache_breakpoint = true },
+        .{ .role = .user, .content = "q1" },
+        .{ .role = .assistant, .content = "a1" },
+        .{ .role = .user, .content = "q2", .effort_update = effort("low") },
+        .{ .role = .assistant, .content = "a2" },
+        .{ .role = .user, .content = "q3" },
+        .{ .role = .assistant, .content = "a3" },
+        .{ .role = .user, .content = "q4", .effort_update = effort("medium") },
+    };
+    const without_updates: model_capabilities.ResolvedProviderOptions = .{ .reasoning = effort("high"), .prompt_caching = true, .cache_markers = .openai };
+    var with_updates = without_updates;
+    with_updates.effort_updates = .{ .listed = .fromSlice(&listed) };
+
+    const plain = try buildGatewayRequestBodyWithOptions(alloc, "[]", &messages, without_updates, .auto);
+    defer alloc.free(plain);
+    const body = try buildGatewayRequestBodyWithOptions(alloc, "[]", &messages, with_updates, .auto);
+    defer alloc.free(body);
+
+    // Byte for byte the request without updates, with each saved update
+    // right before its turn's message; fx's cache marker stays where it was.
+    const turn_two = try withEffortUpdateBefore(alloc, plain, "q2", "low");
+    defer alloc.free(turn_two);
+    const expected = try withEffortUpdateBefore(alloc, turn_two, "q4", "medium");
+    defer alloc.free(expected);
+    try std.testing.expectEqualStrings(expected, body);
+    try std.testing.expect(std.mem.find(u8, body, "\"reasoning\":\"high\"") != null);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, body, "promptCacheBreakpoint"));
+}
+
+test "a request without effort updates prints none, whatever its turns saved" {
+    const alloc = std.testing.allocator;
+    const effort = types.ReasoningEffort.literal;
+    const messages = [_]ChatMessage{
+        .{ .role = .user, .content = "q1" },
+        .{ .role = .assistant, .content = "a1" },
+        .{ .role = .user, .content = "q2", .effort_update = effort("low") },
+    };
+    // A Claude model or GPT-5.5: the request's own effort is the current one.
+    const body = try buildGatewayRequestBodyWithOptions(alloc, "[]", &messages, .{ .reasoning = effort("low") }, .auto);
+    defer alloc.free(body);
+    try std.testing.expect(std.mem.find(u8, body, "reasoningEffortUpdate") == null);
+    try std.testing.expect(std.mem.find(u8, body, "\"role\":\"system\"") == null);
+    try std.testing.expect(std.mem.find(u8, body, "\"reasoning\":\"low\"") != null);
+}
+
+test "a saved update the current model does not list is left out" {
+    const alloc = std.testing.allocator;
+    const effort = types.ReasoningEffort.literal;
+    // Another GPT-6 model with no medium: the provider would reject it.
+    const listed = [_]types.ReasoningEffort{ effort("low"), effort("high") };
+    const messages = [_]ChatMessage{
+        .{ .role = .user, .content = "q1", .effort_update = effort("medium") },
+        .{ .role = .assistant, .content = "a1" },
+        .{ .role = .user, .content = "q2", .effort_update = effort("low") },
+    };
+    const without_updates: model_capabilities.ResolvedProviderOptions = .{ .reasoning = effort("high") };
+    var with_updates = without_updates;
+    with_updates.effort_updates = .{ .listed = .fromSlice(&listed) };
+    const plain = try buildGatewayRequestBodyWithOptions(alloc, "[]", &messages, without_updates, .auto);
+    defer alloc.free(plain);
+    const body = try buildGatewayRequestBodyWithOptions(alloc, "[]", &messages, with_updates, .auto);
+    defer alloc.free(body);
+    const expected = try withEffortUpdateBefore(alloc, plain, "q2", "low");
+    defer alloc.free(expected);
+    try std.testing.expectEqualStrings(expected, body);
+}
+
 test "required gateway request serializes required tool choice and max output" {
     const alloc = std.testing.allocator;
     const messages = [_]ChatMessage{
@@ -1866,6 +1997,7 @@ test "pending tool review closes the exact assistant step with synthetic pending
         "[]",
         &instructions,
         &messages,
+        &.{},
         "install",
         .{ .reasoning = types.ReasoningEffort.literal("minimal") },
         2048,
@@ -1890,6 +2022,67 @@ test "pending tool review closes the exact assistant step with synthetic pending
     try std.testing.expectError(
         error.InvalidGatewayHistory,
         buildGatewayRequestBody(std.testing.allocator, "[]", &messages),
+    );
+}
+
+test "pending tool review puts the reviewer's read turns after the placeholder results" {
+    var cancel = std.atomic.Value(bool).init(false);
+    const deadline = std.Io.Clock.Timestamp.fromNow(io_mod.getIo(), .{
+        .clock = .awake,
+        .raw = .fromMilliseconds(1000),
+    });
+    const instructions = [_]ChatMessage{.{ .role = .system, .content = "Review only install." }};
+    const messages = [_]ChatMessage{
+        .{ .role = .user, .content = "Install dependencies." },
+        .{ .role = .assistant, .tool_calls = &.{
+            .{ .id = "install", .name = "run_command", .arguments_json = "{\"command\":\"pnpm install\"}" },
+        } },
+    };
+    const read_calls = [_]types.ToolCall{
+        .{ .id = "read_1", .name = "read_prior_result", .arguments_json = "{\"handle\":\"answers-1\",\"start_byte\":1,\"byte_count\":100}" },
+    };
+    const read_turns = [_]ChatMessage{
+        .{ .role = .assistant, .tool_calls = &read_calls },
+        .{ .role = .tool, .content = "read-result-marker", .tool_call_id = "read_1", .tool_name = "read_prior_result" },
+    };
+
+    const body = try buildGatewayPendingToolReviewRequestBodyWithMaxOutputTokens(
+        std.testing.allocator,
+        "[]",
+        &instructions,
+        &messages,
+        &read_turns,
+        "install",
+        .{},
+        2048,
+        deadline,
+        &cancel,
+    );
+    defer std.testing.allocator.free(body);
+
+    const placeholder = std.mem.find(u8, body, "Tool call has not executed").?;
+    const read_call = std.mem.find(u8, body, "read_prior_result").?;
+    const read_result = std.mem.find(u8, body, "read-result-marker").?;
+    try std.testing.expect(placeholder < read_call);
+    try std.testing.expect(read_call < read_result);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, body, "read-result-marker"));
+
+    // A read result without its call breaks the history, so the review fails closed.
+    const orphan_result = [_]ChatMessage{read_turns[1]};
+    try std.testing.expectError(
+        error.InvalidGatewayHistory,
+        buildGatewayPendingToolReviewRequestBodyWithMaxOutputTokens(
+            std.testing.allocator,
+            "[]",
+            &instructions,
+            &messages,
+            &orphan_result,
+            "install",
+            .{},
+            2048,
+            deadline,
+            &cancel,
+        ),
     );
 }
 
@@ -1927,6 +2120,7 @@ test "pending review and model requests enforce the same prompt lanes" {
                 "[]",
                 &.{instruction},
                 &messages,
+                &.{},
                 "read",
                 .{},
                 2048,
@@ -1959,6 +2153,7 @@ test "pending tool review rejects missing or duplicate target ids" {
             "[]",
             &instructions,
             &messages,
+            &.{},
             "duplicate",
             .{},
             2048,
@@ -1973,6 +2168,7 @@ test "pending tool review rejects missing or duplicate target ids" {
             "[]",
             &instructions,
             &messages,
+            &.{},
             "missing",
             .{},
             2048,
@@ -1980,6 +2176,67 @@ test "pending tool review rejects missing or duplicate target ids" {
             &cancel,
         ),
     );
+}
+
+test "pending tool review context leaves out the pending call and keeps its shape checks" {
+    var cancel = std.atomic.Value(bool).init(false);
+    const deadline = std.Io.Clock.Timestamp.fromNow(io_mod.getIo(), .{
+        .clock = .awake,
+        .raw = .fromMilliseconds(1000),
+    });
+    const user = ChatMessage{ .role = .user, .content = "Install dependencies." };
+    const messages = [_]ChatMessage{
+        user,
+        .{ .role = .assistant, .tool_calls = &.{
+            .{ .id = "read", .name = "read_file", .arguments_json = "{\"path\":\"package.json\"}" },
+            .{ .id = "install", .name = "run_command", .arguments_json = "{\"command\":\"pnpm install\"}" },
+        } },
+    };
+    const context = try pendingToolReviewContext(std.testing.allocator, &messages, "install", deadline, &cancel);
+    try std.testing.expectEqual(@as(usize, 1), context.len);
+    try std.testing.expectEqual(ChatRole.user, context[0].role);
+    try std.testing.expect(context[0].content.?.ptr == user.content.?.ptr);
+
+    const call = [_]ToolCall{.{ .id = "run", .name = "run_command", .arguments_json = "{}" }};
+    const no_pending = [_]ChatMessage{ user, .{ .role = .user, .content = "Run it." } };
+    const no_calls = [_]ChatMessage{ user, .{ .role = .assistant, .content = "I will run it." } };
+    const one_call = [_]ChatMessage{ user, .{ .role = .assistant, .tool_calls = &call } };
+    const shared = [_]ChatMessage{ user, .{ .role = .assistant, .tool_calls = &.{
+        .{ .id = "run", .name = "run_command", .arguments_json = "{}" },
+        .{ .id = "run", .name = "read_file", .arguments_json = "{}" },
+    } } };
+    const cases = [_]struct { messages: []const ChatMessage, target: []const u8 }{
+        .{ .messages = &.{}, .target = "run" },
+        .{ .messages = &no_pending, .target = "run" },
+        .{ .messages = &no_calls, .target = "run" },
+        .{ .messages = &one_call, .target = "missing" },
+        .{ .messages = &one_call, .target = "" },
+        .{ .messages = &shared, .target = "run" },
+    };
+    for (cases) |case| {
+        try std.testing.expectError(
+            error.InvalidGatewayHistory,
+            pendingToolReviewContext(std.testing.allocator, case.messages, case.target, deadline, &cancel),
+        );
+        try std.testing.expectError(
+            error.InvalidGatewayHistory,
+            expandPendingToolReviewMessages(std.testing.allocator, case.messages, case.target, deadline, &cancel),
+        );
+    }
+}
+
+test "pending tool review context stops at its deadline and on cancel" {
+    var cancel = std.atomic.Value(bool).init(false);
+    const messages = [_]ChatMessage{
+        .{ .role = .user, .content = "Run this." },
+        .{ .role = .assistant, .tool_calls = &.{.{ .id = "run", .name = "run_command", .arguments_json = "{}" }} },
+    };
+    const ahead = std.Io.Clock.Timestamp.fromNow(io_mod.getIo(), .{ .clock = .awake, .raw = .fromMilliseconds(60_000) });
+    const reached = std.Io.Clock.Timestamp.fromNow(io_mod.getIo(), .{ .clock = .awake, .raw = .fromMilliseconds(0) });
+    try std.testing.expectEqual(@as(usize, 1), (try pendingToolReviewContext(std.testing.allocator, &messages, "run", ahead, &cancel)).len);
+    try std.testing.expectError(error.TimedOut, pendingToolReviewContext(std.testing.allocator, &messages, "run", reached, &cancel));
+    cancel.store(true, .seq_cst);
+    try std.testing.expectError(error.Cancelled, pendingToolReviewContext(std.testing.allocator, &messages, "run", ahead, &cancel));
 }
 
 test "buildGatewayRequestBodyWithOptions serializes Gateway Fast provider options" {
@@ -2595,4 +2852,26 @@ test "freeGatewayCompletion frees parsed completions under testing allocator" {
 
     const completion = try parseGatewayCompletion(alloc, body);
     freeGatewayCompletion(alloc, completion);
+}
+
+test "eb03: ChatMessage.input_id leaves Vercel Gateway request body byte-identical" {
+    const alloc = std.testing.allocator;
+    const tool_call = ToolCall{ .id = "call_1", .name = "read_file", .arguments_json = "{}" };
+    const without_id = [_]ChatMessage{
+        .{ .role = .system, .content = "Be concise.", .cache_breakpoint = true },
+        .{ .role = .user, .content = "initial prompt" },
+        .{ .role = .assistant, .tool_calls = &.{tool_call} },
+        .{ .role = .tool, .tool_call_id = "call_1", .tool_name = "read_file", .content = "ok", .tool_result_status = .success },
+        .{ .role = .user, .content = "follow up steer", .restored_steering = true },
+    };
+    var with_id = without_id;
+    with_id[1].input_id = 42;
+    with_id[4].input_id = 43;
+
+    const body_without = try buildGatewayRequestBodyWithOptions(alloc, "[]", &without_id, .{ .prompt_caching = true }, .auto);
+    defer alloc.free(body_without);
+    const body_with = try buildGatewayRequestBodyWithOptions(alloc, "[]", &with_id, .{ .prompt_caching = true }, .auto);
+    defer alloc.free(body_with);
+
+    try std.testing.expectEqualStrings(body_without, body_with);
 }

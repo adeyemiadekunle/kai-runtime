@@ -206,3 +206,61 @@ HTTPS trusts `SSL_CERT_FILE` and `SSL_CERT_DIR` besides the system store (`src/c
 | Built `fx` (`-Dkai-release=0.0.18-kai.2`, local only) in Dotrix's coding image, in an OpenShell 0.1.10 sandbox on Docker, on Anthropic `claude-haiku-5-5` | Dotrix's `test_live_kai_turn_in_a_sandbox_opens_a_pr[fx-anthropic]` passed: OpenShell terminated TLS with its per-sandbox CA, put the key on `POST /v1/messages`, and the turn opened the PR. The published `0.0.18-kai.2` failed the same test with "client TLS handshake failed" on every request. |
 
 Outstanding: hosted CI (ReleaseSafe, macOS arm64), a run as a non-root user, and macOS, where std reads the keychain and the variables still add to it.
+
+## First Kai upstream sync checkpoint: `49197bd9b` + `4b50f5fd5`
+
+This checkpoint integrates 75 first-parent upstream merges (272 upstream commits by reachability). It does not bring the fork to upstream `0ad557780`. The full merge has overlapping changes to session recovery, permission boundaries, and release workflows. Preserve fork behavior and verify each checkpoint before integration. **R0.1, R3.5, R4.3, R7.3, R7.6, R8.1.**
+
+Local verification on macOS arm64 with Zig 0.17.1:
+
+- `zig build`, formatting, CLI shape, public-surface and module boundary checks passed.
+- The freshly built CLI reported `0.0.18`; `FX_PROJECT_CONFIG=off` printed `false` from a clean home.
+- Six loopback-provider ACP tests passed, covering load/resume hooks, configured-provider continuity, and an MCP call. The credential-gated tests were skipped.
+- The PGSO test suite passed (38 tests). The reconciled TypeScript E2E files transpiled, but the full tmux suite was not run locally.
+
+Do not promote or release on these results alone. Hosted Linux and macOS CI, the remaining upstream checkpoints, and Dotrix old-session replay on the eventual published artifact are still gates.
+
+## Second Kai upstream sync checkpoint: `2a906e7dd`
+
+This checkpoint brings the running total to 2,309 upstream ancestry commits integrated, with 4,243 remaining through `0ad557780`. It preserves the fork's CA trust, release isolation, and subagent and session limits. The new host loader applies the existing project-config switch to workspace hook files. User profile hooks remain governed by existing opt-in and trust policy.
+
+Local macOS arm64 verification with Zig 0.17.1:
+
+- `zig build`, Zig formatting, CLI shape, public surface and boundary checks passed.
+- Eight targeted loopback ACP checks over startup, saved sessions, and tool updates passed during the merge. Credential-gated E2E cases were skipped.
+- The hooks CLI regression failed without the host guard and passed with it. All three existing project configuration E2E checks and 38 PGSO tests passed.
+- No live provider request was made. This checkpoint does not qualify as a release build. Complete the remaining upstream sync, hosted Linux and macOS checks, and artifact-level Dotrix compatibility before promotion.
+
+## Third Kai upstream sync checkpoint: `3d977c36`
+
+This checkpoint integrates 587 more upstream commits. Its shared TLS loader keeps both CA settings, requires an absolute path for `SSL_CERT_FILE`, and keeps verification on. It preserves saved output-limit outcomes, new upstream saved reasoning, and the project's configuration and hook restrictions.
+
+- Local macOS arm64: Zig build, formatting, CLI shape, public-surface and hooks boundary checks passed.
+- 128 TLS module and dependent unit tests passed. Five fake-provider or MCP HTTPS E2E tests passed, including an untrusted handshake refusal, successful absolute CA file and directory runs, and explicit rejection of unusable CA files.
+- Twelve local ACP checks, four project-configuration and hook E2E checks, and 35 mocked release-workflow tests passed. Live ACP cases were skipped.
+- No paid provider call, real OpenShell test or release was run for this checkpoint. Hosted checks and artifact-level Dotrix verification remain gates.
+
+## Fourth Kai upstream sync checkpoint: `a9c548a4`
+
+This checkpoint integrates 992 more upstream commits. It combines upstream's streamed ACP command output with Kai's live and historical shell metadata, keeps repository configuration gated, and preserves the fork's token/time stops and concurrent child limit. The existing release triggers and repository restrictions are unchanged; job timeouts satisfy the new upstream CI requirement.
+
+- Local macOS arm64: Zig build and formatting passed, as did 56 focused unit tests for CA handling, concurrent children, and saved session outcomes.
+- 11 TLS, eight ACP, and four project configuration and hook E2E tests passed against local fixtures.
+- Dotrix staging at `7b6c4f42` already recognizes the upstream ACP stop names `max_tokens`, `max_turn_requests`, and `refusal`; no change to the backend parser is required for these names. Verify the released artifact before changing the Dotrix cloud, native and SDK pins together.
+
+## Full Kai upstream sync: `0ad557780`
+
+The fifth merge integrates the remaining 2,664 upstream commits. All 6,552 are now in the fork's sync branch: the upstream CLI baseline is fx 0.0.19. The fork retains its publisher restrictions, targeted TLS trust, local workspace protections, subagent limits, and ACP background-shell metadata. Journal output-limit outcomes now write version 6 and continue to read earlier Kai version-5 outcomes. Checkpoints still use their own version 5. The merge adopts upstream's output-detachment lifecycle so ended turns do not receive stale shell callbacks.
+
+- Local macOS arm64: CLI and ReleaseSafe native SDK compiled; CLI version is 0.0.19.
+- 69 focused Zig tests, 11 loopback TLS checks, 11 ACP checks, four project-configuration and hook checks, and 123 static or mocked workflow tests passed.
+- The freshly built SDK passed the native-to-native journal integration and correlation suite, including old released fixtures and capped-answer replay. This is not Dotrix's two-artifact Postgres test.
+- Live provider cases were not run. Hosted Linux/macOS, Dotrix old-writer/new-reader integration, and OpenShell on the released binary remain separate gates.
+
+## Hosted CI follow-up for Kai Runtime PR #34
+
+The failures at `4d2e372ab` came from four integration gaps: the shared CA-file constant was missing from the upgrade cancellation test build, the shard manifest omitted two fork unit-test modules, upstream ACP fixtures did not explicitly select their child profiles, and a TypeScript turn-event declaration was missing its closing parenthesis. The fork admission test now checks the parsed JSON response, so its expectation no longer hides later test diagnostics from the direct-write audit. Certificate verification, explicit profile admission, and the direct-write rules are unchanged (R0.2, R4.1–R4.3, R7.1, R7.4, R7.6).
+
+Local macOS arm64 verification with Zig 0.17.1: CLI build and focused Zig tests passed; the rebuilt CLI also passed 11 loopback TLS cases. The four direct-write audit cases, the three-shard manifest check, 118 Python corpus and sharding tests, SDK consumer type checks, and the native correlation-ID smoke test passed.
+
+No live provider call or publish was made. Linux and macOS CI must pass on the repaired PR head before staging promotion.

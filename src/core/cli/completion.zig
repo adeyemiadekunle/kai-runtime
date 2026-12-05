@@ -203,11 +203,11 @@ fn buildModel(arena: Allocator, registry: command_specs.TopLevelRegistry, launch
         // Old names, maps, a key fx refuses, and `$schema`, which is for
         // editors, are not settings to offer.
         if (key.deprecated() or key.map or key.kind == .refused or key.where == .editor) continue;
-        if (key.children.len == 0) {
+        if (key.children().len == 0) {
             try model.addSettingKey(arena, key.name);
             continue;
         }
-        for (key.children) |child| {
+        for (key.children()) |child| {
             try model.addSettingKey(arena, try arena.print("{s}.{s}", .{ key.name, child }));
         }
     }
@@ -761,7 +761,7 @@ test "a flag's fixed values come from its list or its placeholder" {
     try std.testing.expectEqualStrings("auto", listed[1]);
     try std.testing.expectEqual(@as(usize, 0), (try fixedValues(arena, .{ .flag = "--limit <1-100>", .description = "" })).len);
     try std.testing.expectEqual(@as(usize, 0), (try fixedValues(arena, .{ .flag = "--model <id>", .description = "" })).len);
-    const resume_values = try placeholderValues(arena, "--resume [last|<id>]");
+    const resume_values = try placeholderValues(arena, "--resume [last|<id>|<folder>]");
     try std.testing.expectEqual(@as(usize, 1), resume_values.len);
     try std.testing.expectEqualStrings("last", resume_values[0]);
 }

@@ -1,8 +1,10 @@
 const std = @import("std");
+const text_utils = @import("../core/shared/text_utils.zig");
 const build_options = @import("build_options");
 const jsonrpc = @import("jsonrpc.zig");
 const core_types = @import("../core/shared/types.zig");
 const io_mod = @import("../core/shared/io.zig");
+const debug_trace = @import("../core/shared/debug_trace.zig");
 
 const Allocator = std.mem.Allocator;
 const writeJsonStr = jsonrpc.writeJsonStr;
@@ -78,6 +80,28 @@ pub const StopReason = enum {
             .refused => "refused",
             .cancelled => "cancelled",
             .yielded => "yielded",
+        };
+    }
+};
+
+/// Who reads a prompt response. ACP v1 clients get the protocol's stop
+/// reasons; libfx keeps the names its result type documents
+/// (`tests/tla/acp/AcpStopReasons.tla` AcpStopReasonValid, LibfxKeepsNames).
+pub const PromptProtocol = enum {
+    acp,
+    libfx,
+
+    pub fn of(minimal_kernel: bool) PromptProtocol {
+        return if (minimal_kernel) .libfx else .acp;
+    }
+
+    fn stopReasonString(self: PromptProtocol, reason: StopReason) []const u8 {
+        if (self == .libfx) return reason.jsonString();
+        return switch (reason) {
+            .max_output_tokens => "max_tokens",
+            .max_model_turns => "max_turn_requests",
+            .refused => "refusal",
+            .end_turn, .cancelled, .yielded => reason.jsonString(),
         };
     }
 };
@@ -180,7 +204,7 @@ pub fn writeUserImageChunk(
     try w.writeAll("{\"sessionUpdate\":\"user_message_chunk\",\"messageId\":");
     try writeJsonStr(message_id, w);
     try w.writeAll(",\"content\":{\"type\":\"image\",\"data\":\"");
-    try std.base64.standard.Encoder.encodeWriter(w, bytes);
+    try std.base64.Base64Encoder.init(std.base64.standard_alphabet_chars, '=').encodeWriter(w, bytes);
     try w.writeAll("\",\"mimeType\":");
     try writeJsonStr(media_type, w);
     try w.writeAll("}}");
@@ -229,8 +253,12 @@ pub fn writeToolCall(
     try w.writeAll(",\"status\":");
     try writeJsonStr(status.jsonString(), w);
     if (raw_input) |value| {
-        try w.writeAll(",\"rawInput\":");
-        try std.json.Stringify.value(value, .{}, w);
+        if (jsonrpc.exceedsValueDepth(value)) {
+            debug_trace.logf("acp", "tool call rawInput left out call_id={s} reason=nests deeper than {d} levels", .{ tool_call_id, jsonrpc.max_value_depth });
+        } else {
+            try w.writeAll(",\"rawInput\":");
+            try text_utils.writeJsonCompact(value, w);
+        }
     }
     try writeToolCallMeta(w, meta);
     try w.writeAll("}");
@@ -280,6 +308,15 @@ pub fn writeToolCallUpdateWithMeta(
     try w.writeAll("}");
 }
 
+/// Content only: the client keeps the status it already has for the call.
+pub fn writeToolCallContentUpdate(w: *std.Io.Writer, tool_call_id: []const u8, content_text: []const u8) !void {
+    try w.writeAll("{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":");
+    try writeJsonStr(tool_call_id, w);
+    try w.writeAll(",\"content\":[{\"type\":\"content\",\"content\":{\"type\":\"text\",\"text\":");
+    try writeJsonStr(content_text, w);
+    try w.writeAll("}}]}");
+}
+
 pub const AgentCapabilities = struct {
     image_prompts: bool,
     /// Accepts client `mcpServers` on session setup.
@@ -320,9 +357,9 @@ pub fn writeInitializeResponse(w: *std.Io.Writer, capabilities: AgentCapabilitie
 /// (`-Dkai-release`), or fx's own version.
 const agent_version = if (build_options.kai_release.len > 0) build_options.kai_release else build_options.app_version;
 
-pub fn writePromptResponse(w: *std.Io.Writer, reason: StopReason) !void {
+pub fn writePromptResponse(w: *std.Io.Writer, reason: StopReason, protocol: PromptProtocol) !void {
     try w.writeAll("{\"stopReason\":");
-    try writeJsonStr(reason.jsonString(), w);
+    try writeJsonStr(protocol.stopReasonString(reason), w);
     try w.writeAll("}");
 }
 
@@ -334,9 +371,14 @@ pub const SteeringDelivery = enum {
 
 /// Answers a steering prompt with its receiving turn's stop reason. Usage is
 /// reported once, on the response to the prompt that started the turn.
-pub fn writeSteeringPromptResponse(w: *std.Io.Writer, reason: StopReason, delivery: SteeringDelivery) !void {
+pub fn writeSteeringPromptResponse(
+    w: *std.Io.Writer,
+    reason: StopReason,
+    delivery: SteeringDelivery,
+    protocol: PromptProtocol,
+) !void {
     try w.writeAll("{\"stopReason\":");
-    try writeJsonStr(reason.jsonString(), w);
+    try writeJsonStr(protocol.stopReasonString(reason), w);
     try w.writeAll(",\"_meta\":{\"fx\":{\"steering\":");
     try writeJsonStr(@tagName(delivery), w);
     try w.writeAll("}}}");
@@ -384,9 +426,10 @@ pub fn writePromptResponseWithUsage(
     w: *std.Io.Writer,
     reason: StopReason,
     usage: core_types.Usage,
+    protocol: PromptProtocol,
 ) !void {
     try w.writeAll("{\"stopReason\":");
-    try writeJsonStr(reason.jsonString(), w);
+    try writeJsonStr(protocol.stopReasonString(reason), w);
     try w.writeAll(",\"usage\":{");
     var first = true;
     inline for (.{
@@ -433,6 +476,23 @@ test "writeAgentMessageChunk produces valid json" {
     try std.testing.expectEqualStrings(expected, out.writer.buffered());
 }
 
+test "writeToolCall leaves out a rawInput nested 257 levels deep" {
+    const alloc = std.testing.allocator;
+    const text = try alloc.alloc(u8, 2 * 257);
+    defer alloc.free(text);
+    @memset(text[0..257], '[');
+    @memset(text[257..], ']');
+    var raw_input = try std.json.parseFromSlice(std.json.Value, alloc, text, .{});
+    defer raw_input.deinit();
+
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    defer out.deinit();
+    try writeToolCall(&out.writer, "call_001", "read_file", "Reading file", .read, .pending, raw_input.value, .{});
+    try std.testing.expect(std.mem.find(u8, out.writer.buffered(), "rawInput") == null);
+    const frame = try std.json.parseFromSlice(std.json.Value, alloc, out.writer.buffered(), .{});
+    defer frame.deinit();
+}
+
 test "writeToolCall produces valid json" {
     const alloc = std.testing.allocator;
     var out: std.Io.Writer.Allocating = .init(alloc);
@@ -474,8 +534,55 @@ test "writePromptResponse produces valid json" {
     const alloc = std.testing.allocator;
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
-    try writePromptResponse(&out.writer, .end_turn);
+    try writePromptResponse(&out.writer, .end_turn, .acp);
     try std.testing.expectEqualStrings("{\"stopReason\":\"end_turn\"}", out.writer.buffered());
+}
+
+test "prompt responses send ACP stop reasons and keep libfx's names" {
+    const alloc = std.testing.allocator;
+    const cases = [_]struct { reason: StopReason, acp: []const u8, libfx: []const u8 }{
+        .{ .reason = .end_turn, .acp = "end_turn", .libfx = "end_turn" },
+        .{ .reason = .max_output_tokens, .acp = "max_tokens", .libfx = "max_output_tokens" },
+        .{ .reason = .max_model_turns, .acp = "max_turn_requests", .libfx = "max_model_turns" },
+        .{ .reason = .refused, .acp = "refusal", .libfx = "refused" },
+        .{ .reason = .cancelled, .acp = "cancelled", .libfx = "cancelled" },
+        .{ .reason = .yielded, .acp = "yielded", .libfx = "yielded" },
+    };
+    comptime std.debug.assert(cases.len == std.enums.values(StopReason).len);
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    defer out.deinit();
+    for (cases) |case| {
+        for ([_]PromptProtocol{ .acp, .libfx }) |protocol| {
+            const expected = if (protocol == .acp) case.acp else case.libfx;
+
+            out.clearRetainingCapacity();
+            try writePromptResponse(&out.writer, case.reason, protocol);
+            const plain = try std.json.parseFromSlice(std.json.Value, alloc, out.written(), .{});
+            defer plain.deinit();
+            try std.testing.expectEqualStrings(expected, plain.value.object.get("stopReason").?.string);
+
+            out.clearRetainingCapacity();
+            try writePromptResponseWithUsage(&out.writer, case.reason, .{ .input_tokens = 3, .output_tokens = 2 }, protocol);
+            const used = try std.json.parseFromSlice(std.json.Value, alloc, out.written(), .{});
+            defer used.deinit();
+            try std.testing.expectEqualStrings(expected, used.value.object.get("stopReason").?.string);
+            try std.testing.expectEqual(@as(i64, 3), used.value.object.get("usage").?.object.get("inputTokens").?.integer);
+
+            for ([_]SteeringDelivery{ .absorbed, .dropped }) |delivery| {
+                out.clearRetainingCapacity();
+                try writeSteeringPromptResponse(&out.writer, case.reason, delivery, protocol);
+                const steered = try std.json.parseFromSlice(std.json.Value, alloc, out.written(), .{});
+                defer steered.deinit();
+                try std.testing.expectEqualStrings(expected, steered.value.object.get("stopReason").?.string);
+                try std.testing.expectEqualStrings(
+                    @tagName(delivery),
+                    steered.value.object.get("_meta").?.object.get("fx").?.object.get("steering").?.string,
+                );
+            }
+        }
+    }
+    try std.testing.expectEqual(PromptProtocol.libfx, PromptProtocol.of(true));
+    try std.testing.expectEqual(PromptProtocol.acp, PromptProtocol.of(false));
 }
 
 test "StopReason jsonString values" {
@@ -540,6 +647,23 @@ test "writeToolCallUpdate without content" {
     try writeToolCallUpdate(&out.writer, "call_003", .in_progress, null);
     try std.testing.expect(std.mem.find(u8, out.writer.buffered(), "\"in_progress\"") != null);
     try std.testing.expect(std.mem.find(u8, out.writer.buffered(), "content") == null);
+}
+
+test "writeToolCallContentUpdate omits the status and keeps the content" {
+    const alloc = std.testing.allocator;
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    defer out.deinit();
+    try writeToolCallContentUpdate(&out.writer, "call_004", "LATE_STDOUT");
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, out.writer.buffered(), .{});
+    defer parsed.deinit();
+
+    const update = parsed.value.object;
+    try std.testing.expectEqualStrings("tool_call_update", update.get("sessionUpdate").?.string);
+    try std.testing.expectEqualStrings("call_004", update.get("toolCallId").?.string);
+    try std.testing.expect(update.get("status") == null);
+    const block = update.get("content").?.array.items[0].object.get("content").?.object;
+    try std.testing.expectEqualStrings("text", block.get("type").?.string);
+    try std.testing.expectEqualStrings("LATE_STDOUT", block.get("text").?.string);
 }
 
 test "writeInitializeResponse contains required fields" {
@@ -637,11 +761,11 @@ test "model recovery info update wraps the shared report and is clearable" {
     defer out.deinit();
     try writeModelRecoveryInfoUpdate(&out.writer, .{
         .kind = .waiting,
-        .text = core_types.testRecoveryText("Gateway error · next try in 8s · attempt 4 · 1m 12s"),
+        .text = core_types.testRecoveryText("Gateway error · retrying in 8s (try 5) · 1m 12s"),
         .attempt = 4,
     });
     try std.testing.expectEqualStrings(
-        "{\"sessionUpdate\":\"session_info_update\",\"_meta\":{\"fx\":{\"modelResponseRecovery\":{\"state\":\"waiting\",\"attempt\":4,\"message\":\"Gateway error · next try in 8s · attempt 4 · 1m 12s\"}}}}",
+        "{\"sessionUpdate\":\"session_info_update\",\"_meta\":{\"fx\":{\"modelResponseRecovery\":{\"state\":\"waiting\",\"attempt\":4,\"message\":\"Gateway error · retrying in 8s (try 5) · 1m 12s\"}}}}",
         out.writer.buffered(),
     );
 

@@ -1,5 +1,6 @@
 const std = @import("std");
 const command_lex = @import("command_lex.zig");
+const env_settings = @import("../config/env_settings.zig");
 const safe_git = @import("safe_git.zig");
 
 const max_command_bytes = 8 * 1024;
@@ -27,7 +28,9 @@ pub fn knownReversibleAutoCommand(
         return false;
     }
 
-    var argv = command_lex.tokenize_argv(alloc, trimmed) catch |err| switch (err) {
+    // tokenize_argv skips the blanks at the ends itself, and keeps an escaped
+    // one, as in `node\ `, in its word.
+    var argv = command_lex.tokenize_argv(alloc, command) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return false,
     };
@@ -63,14 +66,7 @@ fn isUnsupportedAutoOperator(token: command_lex.ArgvToken) bool {
 fn isUnsupportedAutoControlOperator(token: command_lex.ArgvToken) bool {
     if (token.quoted) return false;
     if (std.mem.eql(u8, token.value, "&&")) return false;
-    return std.mem.eql(u8, token.value, "|") or
-        std.mem.eql(u8, token.value, "||") or
-        std.mem.eql(u8, token.value, "&") or
-        std.mem.eql(u8, token.value, ";") or
-        std.mem.eql(u8, token.value, "(") or
-        std.mem.eql(u8, token.value, ")") or
-        std.mem.eql(u8, token.value, "{") or
-        std.mem.eql(u8, token.value, "}");
+    return command_lex.isControlOperator(token.value);
 }
 
 /// `tokens` without a trailing unquoted `2>&1`, the one redirection a
@@ -287,6 +283,16 @@ const PrintfPolicy = struct {
     format_language: PrintfFormatLanguage = .portable_literal_newline_percent_string,
 };
 
+test "an escaped blank at the end of a review-free command stays in its last word" {
+    // sh runs `which 'node '`, and fx reads the same words: a trim of the
+    // command's ends would leave a `\` that escapes nothing.
+    for ([_][]const u8{ "which node\\ ", "which node\\\t", "  which node\\  " }) |command| {
+        try std.testing.expect(try knownReversibleAutoCommand(std.testing.allocator, command, false));
+    }
+    // A `\` at the very end still escapes nothing.
+    try std.testing.expect(!try knownReversibleAutoCommand(std.testing.allocator, "which node\\", false));
+}
+
 test "known reversible auto commands exclude destructive and hidden effects" {
     for ([_][]const u8{
         "node -v",
@@ -497,7 +503,7 @@ fn planWithGit(
         return .{ .approval_required = .unsupported_platform };
     }
 
-    const trimmed = std.mem.trim(u8, command, " \t\n");
+    const trimmed = std.mem.trim(u8, command, command_lex.whitespace);
     if (trimmed.len == 0) return .{ .approval_required = .unknown_command };
     if (trimmed.len > max_command_bytes) return .{ .approval_required = .unsupported_argument };
     if (validateShellShape(trimmed)) |reason| {
@@ -639,11 +645,7 @@ fn parseStage(
 
 fn isOperatorToken(token: command_lex.ArgvToken) bool {
     if (token.quoted) return false;
-    return std.mem.eql(u8, token.value, "|") or
-        std.mem.eql(u8, token.value, "||") or
-        std.mem.eql(u8, token.value, "&") or
-        std.mem.eql(u8, token.value, "&&") or
-        std.mem.eql(u8, token.value, ";") or
+    return command_lex.isListOperator(token.value) or
         command_lex.redirection_kind(token.value) != null;
 }
 
@@ -1246,14 +1248,22 @@ fn expectArgv(expected: []const []const u8, actual: []const []const u8) !void {
     }
 }
 
+/// Appends `value` as one single-quoted shell word. Single quotes cannot be
+/// escaped inside single quotes, so each one closes the word, adds an escaped
+/// quote, and reopens it.
 fn appendShellSingleQuoted(
     list: *std.ArrayList(u8),
     alloc: std.mem.Allocator,
     value: []const u8,
 ) !void {
-    std.debug.assert(std.mem.findScalar(u8, value, '\'') == null);
     try list.append(alloc, '\'');
-    try list.appendSlice(alloc, value);
+    for (value) |byte| {
+        if (byte == '\'') {
+            try list.appendSlice(alloc, "'\\''");
+        } else {
+            try list.append(alloc, byte);
+        }
+    }
     try list.append(alloc, '\'');
 }
 
@@ -1271,6 +1281,21 @@ fn buildPrintfCommand(
         try appendShellSingleQuoted(&command, alloc, value);
     }
     return command.toOwnedSlice(alloc);
+}
+
+test "shell quoting writes a single quote as close, escaped quote, reopen" {
+    const cases = [_]struct { value: []const u8, expected: []const u8 }{
+        .{ .value = "it's", .expected = "printf '%s' 'it'\\''s'" },
+        .{ .value = "", .expected = "printf '%s' ''" },
+        .{ .value = "'''", .expected = "printf '%s' ''\\'''\\'''\\'''" },
+        .{ .value = "'x", .expected = "printf '%s' ''\\''x'" },
+        .{ .value = "x'", .expected = "printf '%s' 'x'\\'''" },
+    };
+    for (cases) |case| {
+        const command = try buildPrintfCommand(std.testing.allocator, "%s", &.{case.value});
+        defer std.testing.allocator.free(command);
+        try std.testing.expectEqualStrings(case.expected, command);
+    }
 }
 
 fn expectNativePrintfEquivalent(command: []const u8, target_os: std.Target.Os.Tag) !void {
@@ -2138,7 +2163,7 @@ fn parityExpectations(arena: std.mem.Allocator, command: []const u8) ![]const Pa
     var expectations: std.ArrayList(ParityExpectation) = .empty;
     if (try knownReversibleAutoCommand(arena, command, false)) {
         // Splits the way `knownReversibleAutoCommand` does.
-        const argv = try command_lex.tokenize_argv(arena, std.mem.trim(u8, command, " \t"));
+        const argv = try command_lex.tokenize_argv(arena, command);
         var stages: std.ArrayList([]const []const u8) = .empty;
         var start: usize = 0;
         for (0..argv.tokens.len + 1) |index| {
@@ -2151,7 +2176,7 @@ fn parityExpectations(arena: std.mem.Allocator, command: []const u8) ![]const Pa
     const admission = try planWithGit(arena, command, "/workspace", false, @import("builtin").target.os.tag, test_git);
     if (admission == .direct_read_only) {
         // Splits the way `planWithGit` does: one stage per pipeline segment.
-        const segments = try command_lex.pipe_segments(arena, std.mem.trim(u8, command, " \t\n"));
+        const segments = try command_lex.pipe_segments(arena, std.mem.trim(u8, command, command_lex.whitespace));
         var stages: std.ArrayList([]const []const u8) = .empty;
         for (segments) |segment| {
             const argv = try command_lex.tokenize_argv(arena, segment.text);
@@ -2203,12 +2228,29 @@ fn parityShellPath(shell: ParityShell) !?[]const u8 {
         std.Io.Dir.accessAbsolute(std.testing.io, path, .{}) catch continue;
         return path;
     }
-    if (try std.testing.environ.contains(std.testing.allocator, "FX_TEST_SHELL_PARITY_ALL_SHELLS")) {
+    var environ = try std.process.Environ.createMap(std.testing.environ, std.testing.allocator);
+    defer environ.deinit();
+    if (missingShellFails(environ.get("FX_TEST_SHELL_PARITY_ALL_SHELLS"))) {
         // The failure output names the path where the shell was expected.
         std.testing.expectEqualStrings(shell.paths[0], "") catch {};
         return error.TestShellParityShellMissing;
     }
     return null;
+}
+
+/// Whether `raw`, the value of `FX_TEST_SHELL_PARITY_ALL_SHELLS`, makes a
+/// missing shell fail the check instead of skipping it. Only an on value such
+/// as `1` turns it on.
+fn missingShellFails(raw: ?[]const u8) bool {
+    return env_settings.testSwitchOn(raw);
+}
+
+test "only an on value fails a missing parity shell" {
+    try std.testing.expect(!missingShellFails(null));
+    try std.testing.expect(!missingShellFails("0"));
+    try std.testing.expect(!missingShellFails(""));
+    try std.testing.expect(!missingShellFails("false"));
+    try std.testing.expect(missingShellFails("1"));
 }
 
 fn runParityShell(
@@ -2402,6 +2444,9 @@ const parity_review_free_commands = [_][]const u8{
     "npm -v",
     "which node",
     "which node npm bun",
+    // An escaped blank at the end is part of the last word.
+    "which node\\ ",
+    "which node\\\t",
     "git status",
     "git status --short --branch",
     "git remote -v",

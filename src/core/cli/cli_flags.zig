@@ -210,6 +210,21 @@ pub fn failureOf(start: Parser) ?Failure {
     return null;
 }
 
+/// Whether `--json` appears as a real option in `start`, skipping option
+/// values and stopping at `--`.
+pub fn hasJsonFlag(start: Parser) bool {
+    var parser = start;
+    while (true) {
+        const item = (parser.next() catch continue) orelse break;
+        const match = switch (item) {
+            .positional => continue,
+            .option => |option| option,
+        };
+        if (std.mem.eql(u8, flagName(parser.docs[match.index]), "--json")) return true;
+    }
+    return false;
+}
+
 /// The whole numbers a flag takes when its placeholder names a range, such as
 /// `--limit <1-100>`; null for any other placeholder.
 pub fn valueRange(doc: OptionDoc) ?struct { min: u64, max: u64 } {
@@ -311,6 +326,10 @@ test "the flag parser keeps its laws on fuzzed command lines" {
             "caf\xc3\xa9\x00--\xff\xfe",
         }) ++ @import("fuzz_corpus").cli_flags.*),
     });
+}
+
+test "every saved input of the cli_flags fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").cli_flags);
 }
 
 /// The input splits at zero bytes into up to 16 arguments, which parse
