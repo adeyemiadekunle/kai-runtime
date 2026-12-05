@@ -206,3 +206,16 @@ HTTPS trusts `SSL_CERT_FILE` and `SSL_CERT_DIR` besides the system store (`src/c
 | Built `fx` (`-Dkai-release=0.0.18-kai.2`, local only) in Dotrix's coding image, in an OpenShell 0.1.10 sandbox on Docker, on Anthropic `claude-haiku-5-5` | Dotrix's `test_live_kai_turn_in_a_sandbox_opens_a_pr[fx-anthropic]` passed: OpenShell terminated TLS with its per-sandbox CA, put the key on `POST /v1/messages`, and the turn opened the PR. The published `0.0.18-kai.2` failed the same test with "client TLS handshake failed" on every request. |
 
 Outstanding: hosted CI (ReleaseSafe, macOS arm64), a run as a non-root user, and macOS, where std reads the keychain and the variables still add to it.
+
+## First Kai upstream sync checkpoint: `49197bd9b` + `4b50f5fd5`
+
+This checkpoint integrates 75 first-parent upstream merges (272 upstream commits by reachability). It does not bring the fork to upstream `0ad557780`. The full merge has overlapping changes to session recovery, permission boundaries, and release workflows. Preserve fork behavior and verify each checkpoint before integration. **R0.1, R3.5, R4.3, R7.3, R7.6, R8.1.**
+
+Local verification on macOS arm64 with Zig 0.17.1:
+
+- `zig build`, formatting, CLI shape, public-surface and module boundary checks passed.
+- The freshly built CLI reported `0.0.18`; `FX_PROJECT_CONFIG=off` printed `false` from a clean home.
+- Six loopback-provider ACP tests passed, covering load/resume hooks, configured-provider continuity, and an MCP call. The credential-gated tests were skipped.
+- The PGSO test suite passed (38 tests). The reconciled TypeScript E2E files transpiled, but the full tmux suite was not run locally.
+
+Do not promote or release on these results alone. Hosted Linux and macOS CI, the remaining upstream checkpoints, and Dotrix old-session replay on the eventual published artifact are still gates.

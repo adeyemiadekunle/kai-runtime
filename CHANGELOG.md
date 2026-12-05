@@ -4,6 +4,11 @@
 
 Changes on the Kai runtime fork (adeyemiadekunle/kai-runtime) since the fx 0.0.17 release, not yet in a release. The release workflow publishes only the notes between the release markers below, so this section isn't published until it becomes a version.
 
+### Upstream sync
+
+- Integrated the first 272 upstream commits through `4b50f5fd5` (75 first-parent merges). This is a checkpoint toward `0ad557780`, not the full upstream sync.
+- This checkpoint includes session forks, saved output and tool rows, subagent steering and replay, and clearer MCP login and tool-visibility messages. Keeps Kai’s TLS trust-root handling and release identification.
+
 ### New Features
 
 - Packaging: added `.github/workflows/publish-dev-libfx.yml` and `-dev.<suffix>` support in `scripts/package-private-libfx.sh`, `scripts/package-private-cli.sh`, and `zig build -Dkai-release` (`build.zig`, `update_target.max_version_bytes = 48`) to publish `staging`/branch development prereleases under the npm `dev` dist-tag without changing `latest`.
@@ -64,7 +69,7 @@ Changes on the Kai runtime fork (adeyemiadekunle/kai-runtime) since the fx 0.0.1
 
 <!-- release:start -->
 
-**Subagents are more reliable. The tool view is refreshed, with one short row per call. Shell commands run 3.1× to 4.8× faster, about 24 to 37 ms instead of about 115 ms.**
+**Subagents are more reliable. The tool view is refreshed, with one short row per call. Shell commands run 3.1× to 4.8× faster.**
 
 ### Improvements
 
@@ -76,7 +81,7 @@ Changes on the Kai runtime fork (adeyemiadekunle/kai-runtime) since the fx 0.0.1
 - A toolbox call's row names its tool while its arguments stream in.
 - The compaction row shows how much of the summary is written and counts its own time.
 - Ctrl+O opens at once after a compaction.
-- Shell commands run 3.1× to 4.8× faster with an MCP server configured, about 24 to 37 ms instead of about 115 ms.
+- Shell commands run 3.1× to 4.8× faster with an MCP server configured.
 - `shell` can wait up to 5 minutes for a command when the model asks.
 - Long command output keeps its newest lines.
 - Shell results send the model an output handle only when the output was cut, so later requests carry less.
