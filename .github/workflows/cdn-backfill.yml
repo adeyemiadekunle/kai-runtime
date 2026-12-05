@@ -28,6 +28,7 @@ jobs:
     # Upstream's publishing: the Kai runtime fork publishes through publish-private-libfx.yml instead.
     if: github.repository == 'vercel-labs/fx'
     runs-on: ubuntu-latest
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
 

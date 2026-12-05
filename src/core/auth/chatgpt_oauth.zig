@@ -326,6 +326,13 @@ fn finishSignIn(raw: ?*anyopaque, alloc: Allocator, saved: bool) void {
     context.finishCallback(alloc, saved);
 }
 
+/// Ends the wait for browser authorization when the terminal hung up, so fx
+/// exits 129 quietly (`tests/tla/cli_hangup/CliHangup.tla` `GoneIsQuiet`).
+fn failIfTerminalHungUp() error{TerminalHungUp}!void {
+    if (ui_terminal.terminalHungUp(std.posix.STDIN_FILENO) or
+        ui_terminal.terminalHungUp(std.posix.STDOUT_FILENO)) return error.TerminalHungUp;
+}
+
 pub fn runLogin(
     alloc: Allocator,
     transport: oauth_transport.Provider,
@@ -347,7 +354,10 @@ pub fn runLogin(
 
     while (true) {
         switch (runtime.pollTransition(alloc)) {
-            .none => try io_mod.getIo().sleep(.fromMilliseconds(50), .awake),
+            .none => {
+                try failIfTerminalHungUp();
+                try io_mod.getIo().sleep(.fromMilliseconds(50), .awake);
+            },
             .succeeded => |completion| {
                 var owned = completion;
                 defer owned.deinit(alloc);
@@ -583,7 +593,8 @@ fn chatGptRefreshRequiresSignIn(body: []const u8) bool {
 }
 
 fn accessTokenExpiresAtMs(alloc: Allocator, token: []const u8) !i64 {
-    var parsed = try accessTokenClaims(alloc, token);
+    var wiping: secret.Wiping = .init(alloc);
+    var parsed = try accessTokenClaims(&wiping, token);
     defer parsed.deinit();
     const exp = parsed.value.object.get("exp") orelse return error.InvalidChatGptOAuthResponse;
     if (exp != .integer or exp.integer <= 0) return error.InvalidChatGptOAuthResponse;
@@ -670,7 +681,8 @@ fn requestAcceptedWithBounds(
 }
 
 pub fn extractAccountId(alloc: Allocator, token: []const u8) ![]u8 {
-    var parsed = try accessTokenClaims(alloc, token);
+    var wiping: secret.Wiping = .init(alloc);
+    var parsed = try accessTokenClaims(&wiping, token);
     defer parsed.deinit();
     const claim = parsed.value.object.get(jwt_auth_claim) orelse return error.InvalidChatGptAccessToken;
     if (claim != .object) return error.InvalidChatGptAccessToken;
@@ -678,8 +690,8 @@ pub fn extractAccountId(alloc: Allocator, token: []const u8) ![]u8 {
         return error.InvalidChatGptAccessToken;
 }
 
-fn accessTokenClaims(alloc: Allocator, token: []const u8) !std.json.Parsed(std.json.Value) {
-    return jwt_claims.parse(alloc, token) catch |err| switch (err) {
+fn accessTokenClaims(wiping: *secret.Wiping, token: []const u8) !std.json.Parsed(std.json.Value) {
+    return jwt_claims.parse(wiping, token) catch |err| switch (err) {
         error.OutOfMemory => error.OutOfMemory,
         error.InvalidJwt => error.InvalidChatGptAccessToken,
     };
@@ -787,6 +799,43 @@ test "ChatGPT account id is extracted from the namespaced JWT claim" {
     const account_id = try extractAccountId(alloc, token);
     defer alloc.free(account_id);
     try std.testing.expectEqualStrings("acct_test", account_id);
+}
+
+test "reading the claims of a Codex access token gives back no block that still holds them" {
+    const testing_allocator = @import("../shared/testing_allocator.zig");
+    const accessToken = struct {
+        fn make(claims: []const u8) ![]u8 {
+            const a = std.testing.allocator;
+            const encoded = try a.alloc(u8, std.base64.url_safe_no_pad.Encoder.calcSize(claims.len));
+            defer a.free(encoded);
+            _ = std.base64.url_safe_no_pad.Encoder.encode(encoded, claims);
+            return a.print("header.{s}.signature", .{encoded});
+        }
+    }.make;
+    const signed_in = try accessToken("{\"sub\":\"SECRET_MARK\",\"exp\":1700000000,\"https://api.openai.com/auth\":{\"chatgpt_account_id\":\"acct_test\"}}");
+    defer std.testing.allocator.free(signed_in);
+    const no_account = try accessToken("{\"sub\":\"SECRET_MARK\"}");
+    defer std.testing.allocator.free(no_account);
+    {
+        var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+        const alloc = scan.allocator();
+        {
+            const account_id = try extractAccountId(alloc, signed_in);
+            defer alloc.free(account_id);
+            try std.testing.expectEqualStrings("acct_test", account_id);
+        }
+        try scan.expectWiped();
+    }
+    {
+        var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+        try std.testing.expectEqual(@as(i64, 1700000000 * std.time.ms_per_s), try accessTokenExpiresAtMs(scan.allocator(), signed_in));
+        try scan.expectWiped();
+    }
+    {
+        var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+        try std.testing.expectError(error.InvalidChatGptAccessToken, extractAccountId(scan.allocator(), no_account));
+        try scan.expectWiped();
+    }
 }
 
 test "ChatGPT sign-in refuses an account id unsafe for HTTP headers before saving" {

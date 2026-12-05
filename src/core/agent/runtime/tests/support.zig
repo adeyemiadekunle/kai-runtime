@@ -43,6 +43,7 @@ const runtime_deps = @import("../deps.zig");
 const runtime_lifecycle = @import("../lifecycle.zig");
 const runtime_agent = @import("../agent.zig");
 const runtime_orchestrator = @import("../orchestrator.zig");
+const runtime_request_recovery = @import("../request_recovery.zig");
 const runtime_tool_contracts = @import("../tool_contracts.zig");
 
 const Allocator = std.mem.Allocator;
@@ -265,6 +266,10 @@ pub const FakeGateway = struct {
     /// A continued tail means history projection ended on an assistant
     /// message. Only tests of that repair may accept it.
     allow_assistant_tail_continuation: bool = false,
+    /// A provider compaction request sends the start of the conversation,
+    /// which ends on a reply; the compaction option is what it asks for.
+    /// Only tests that answer one with a block may accept it.
+    allow_compaction_reply_tail: bool = false,
 
     pub fn init(alloc: Allocator, completions: []const FakeCompletion) FakeGateway {
         return .{ .alloc = alloc, .completions = completions };
@@ -301,7 +306,9 @@ pub const FakeGateway = struct {
         const payload = request.prepared_request_body orelse
             try builtin_gateway.buildAgentRequest(alloc, request.data());
         defer if (request.prepared_request_body == null) alloc.free(payload);
-        try expectReplyablePromptTail(alloc, payload, self.allow_assistant_tail_continuation);
+        if (!(self.allow_compaction_reply_tail and request.purpose == .compaction)) {
+            try expectReplyablePromptTail(alloc, payload, self.allow_assistant_tail_continuation);
+        }
         try self.request_bodies.append(self.alloc, try self.alloc.dupe(u8, payload));
         try self.request_models.append(self.alloc, try self.alloc.dupe(u8, request.model));
         try self.request_api_keys.append(self.alloc, try self.alloc.dupe(u8, request.credential.secret() orelse ""));
@@ -635,6 +642,11 @@ pub const FakeAgentRuntimeDeps = struct {
     continue_on_need_user: ?*std.atomic.Value(bool) = null,
     /// Presses Esc (sets the flag) when a request waits for the user.
     cancel_on_need_user: ?*std.atomic.Value(bool) = null,
+    /// Asks for a compaction when a request is sent again, as a `/compact`
+    /// the person sends while it retries does: `runFakePrompt` points
+    /// `pending_compaction` at the running agent's `compaction_requested`.
+    compact_on_retrying: bool = false,
+    pending_compaction: ?*bool = null,
     /// Closes the sign-in (sets the flag) when a request waits for one.
     sign_in_closed_on_sign_in_wait: ?*std.atomic.Value(bool) = null,
     /// Records prompts handed back to the composer.
@@ -667,6 +679,9 @@ pub const FakeAgentRuntimeDeps = struct {
     out_of_credits_choices: []const runtime_deps.OutOfCreditsChoice = &.{},
     out_of_credits_index: usize = 0,
     out_of_credits_count: usize = 0,
+    /// The window closes while the out-of-credits picker is up: every
+    /// request in flight is closed, as SIGHUP does, before the answer.
+    close_window_at_out_of_credits: bool = false,
     /// The Gateway model a subagent's waiting request continues on, as the
     /// view's picker chose it; taken once. Null: the request keeps its model.
     continue_model: ?[]const u8 = null,
@@ -725,6 +740,10 @@ pub const FakeAgentRuntimeDeps = struct {
     recovery_record_save_failures: usize = 0,
     /// The turn has pieces on disk, so a save between sends lands.
     recovery_turn_written: bool = true,
+    /// Wires `append_turn_piece` as a session log that keeps the turn open
+    /// until its end (`session_log_turns`), counting the pieces it takes.
+    enable_session_log: bool = false,
+    session_log_pieces: usize = 0,
     /// How many times the turn was marked as yielded (`mark_turn_yielded`).
     turn_yielded_marks: usize = 0,
     /// The host marks a yielded turn; false is a host that saves no session.
@@ -918,6 +937,8 @@ pub const FakeAgentRuntimeDeps = struct {
             .continue_selection = if (self.continue_model != null) continueSelection else null,
             .ask_daily_limit = askDailyLimit,
             .save_recovery_record = if (self.enable_recovery_record) saveRecoveryRecord else null,
+            .append_turn_piece = if (self.enable_session_log) appendSessionLogPiece else null,
+            .session_log_turns = self.enable_session_log,
             .mark_turn_yielded = if (self.enable_turn_yield_marks) markTurnYielded else null,
             .hold_for_restart = if (self.restart_hold_end != null) holdForRestart else null,
             .available_model_capabilities = availableModelCapabilities,
@@ -1128,6 +1149,11 @@ pub const FakeAgentRuntimeDeps = struct {
         };
     }
 
+    fn appendSessionLogPiece(raw: *anyopaque, _: runtime_deps.TurnProgress) !void {
+        const self: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw));
+        self.session_log_pieces += 1;
+    }
+
     fn saveRecoveryRecord(raw: *anyopaque, write: types.RecoveryRecordWrite) !bool {
         const self: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw));
         if (!self.recovery_turn_written) return false;
@@ -1179,6 +1205,7 @@ pub const FakeAgentRuntimeDeps = struct {
     fn askOutOfCredits(raw: *anyopaque) !runtime_deps.OutOfCreditsChoice {
         const self: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw));
         self.out_of_credits_count += 1;
+        if (self.close_window_at_out_of_credits) _ = runtime_request_recovery.RequestRecovery.closeActive();
         if (self.out_of_credits_index < self.out_of_credits_choices.len) {
             const choice = self.out_of_credits_choices[self.out_of_credits_index];
             self.out_of_credits_index += 1;
@@ -2079,6 +2106,9 @@ pub const FakeAgentRuntimeDeps = struct {
             return error.TestRouteRecoveryPublicationFailed;
         }
         try self.route_recovery_statuses.append(self.alloc, status);
+        if (status.kind == .retrying and self.compact_on_retrying) {
+            if (self.pending_compaction) |pending| pending.* = true;
+        }
         if (status.kind == .need_user) {
             if (self.continue_on_need_user) |flag| flag.store(true, .seq_cst);
             if (self.cancel_on_need_user) |flag| flag.store(true, .seq_cst);
@@ -2330,6 +2360,8 @@ pub fn runFakePromptWithLifecycle(
     var agent: runtime_agent.Agent = .{};
     defer agent.deinit(hooks.alloc);
     try agent.restoreHistory(hooks.alloc, job.history);
+    hooks.pending_compaction = &agent.compaction_requested;
+    defer hooks.pending_compaction = null;
     try runtime_orchestrator.processAgentPrompt(
         &agent,
         &deps,

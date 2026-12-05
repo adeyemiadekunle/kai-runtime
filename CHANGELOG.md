@@ -11,6 +11,7 @@ Changes on the Kai runtime fork (adeyemiadekunle/kai-runtime) since the fx 0.0.1
 - Integrated 2,037 more upstream commits through `2a906e7dd` (450 additional first-parent merges), including saved execution and ACP session and tool updates. The fork retains Kai's TLS trust-root handling, subagent limits, release workflows, and output-limit recovery. Another 4,243 upstream commits through `0ad557780` remain.
 - When a host disables project configuration, Kai now ignores the workspace's native and Claude hook files. User-owned profile hooks still follow the user's settings and the existing trust checks.
 - Integrated 587 more upstream commits through `3d977c36`, for a total of 2,896. This brings upstream's shared TLS and saved per-turn reasoning into the fork while keeping its sandbox restrictions and output-limit recovery. Another 3,656 upstream commits through `0ad557780` remain.
+- Integrated 992 more upstream commits through `a9c548a4`, for a total of 3,888. Includes single-read CA handling, live ACP shell output while preserving Kai shell metadata, and bounded fork release jobs. Another 2,664 upstream commits remain.
 
 ### New Features
 

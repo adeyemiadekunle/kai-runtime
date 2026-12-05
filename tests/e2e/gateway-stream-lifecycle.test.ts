@@ -35,7 +35,7 @@ import {
 } from "./conditional-guidance-oracle";
 import { expectPermissionModeContext } from "./permission-mode-context";
 import { completion as configuredCompletion, createConfiguredProviderFixture } from "./fixtures/chat-completions";
-import { childLines, childWork, compactionRecordPath, copyV1Fixture, holdChildAnswer, logLines, onlySessionId, rootSessionIds, savedSession, savedSessionIds, savedToolCallIds, savedText, savedToolResults, sessionDir, withoutConversionNotice } from "./saved-sessions";
+import { childLines, childWork, compactionRecordPath, copyV1Fixture, holdChildAnswer, logLines, onlySessionId, parseCompleteJsonlLines, rootSessionIds, savedSession, savedSessionIds, savedToolCallIds, savedText, savedToolResults, sessionDir, withoutConversionNotice } from "./saved-sessions";
 import { stdoutFrames } from "./render-lab/tape";
 import {
   fakeGatewayFinalText,
@@ -49,8 +49,10 @@ import {
   TmuxSession,
   tmuxAvailable,
   turnSettled,
+  shellQuote,
 } from "./tmux-helpers";
 import { ignoresFileModes } from "./file-modes";
+import { ipv6LoopbackAvailable } from "./fixtures/shared-helpers";
 
 const MODEL = "openai/gpt-5.5";
 /** The frame every subagent report arrives in (`src/core/subagent/reports.zig`). */
@@ -189,8 +191,8 @@ function compactionRaceFixture(label: string) {
     /// Whether `racer`'s own log has committed its turn: its finish line to
     /// main's session comes next.
     childCommitted: () => savedSessionIds(root.home).some((id) => {
-      const log = readFileSync(join(sessionDir(root.home, id), "log.jsonl"), "utf8");
-      return JSON.parse(log.split("\n", 1)[0]!).role === "child" && log.includes('"kind":"turn_committed"');
+      const lines = parseCompleteJsonlLines(readFileSync(join(sessionDir(root.home, id), "log.jsonl"), "utf8"));
+      return lines[0]?.role === "child" && lines.some((line) => line.kind === "turn_committed");
     }),
     dispose: () => {
       held.dispose();
@@ -1057,9 +1059,11 @@ function writeMcpFixture(
   const readyPath = join(root.root, "mcp.ready");
   writeFileSync(
     scriptPath,
-    `const { appendFileSync, writeFileSync } = require("node:fs");
+    `const { appendFileSync, renameSync, writeFileSync } = require("node:fs");
 const callLogPath = process.env.FX_MCP_CALL_LOG;
-writeFileSync(process.env.FX_MCP_PID_PATH, String(process.pid));
+const pidTempPath = process.env.FX_MCP_PID_PATH + "." + process.pid + ".tmp";
+writeFileSync(pidTempPath, String(process.pid));
+renameSync(pidTempPath, process.env.FX_MCP_PID_PATH);
 let buffer = Buffer.alloc(0);
 
 function send(message) {
@@ -1577,6 +1581,37 @@ describe("gateway stream lifecycle", () => {
     }
   }, 30_000);
 
+  test.skipIf(!ipv6LoopbackAvailable())("FX_GATEWAY_BASE_URL at http://[::1]:<port> lists models and answers fx ask over the IPv6 loopback address", async () => {
+    const root = createFixtureRoot("ipv6-loopback-gateway");
+    const tracePath = join(root.root, "trace.log");
+    // The fake gateway listens on every local address, the IPv6 loopback one too.
+    const gateway = startGateway(() => fakeGatewayFinalText("IPV6_LOOPBACK_GATEWAY_REPLY"));
+    const port = new URL(gateway.baseUrl).port;
+    const onIpv6 = (url: string) => url.replace(`http://127.0.0.1:${port}`, `http://[::1]:${port}`);
+    const env = {
+      ...fixtureEnv(root, gateway, tracePath),
+      FX_GATEWAY_BASE_URL: onIpv6(gateway.baseUrl),
+      FX_GATEWAY_CHAT_URL: onIpv6(gateway.chatUrl),
+      FX_TEST_GATEWAY_CHAT_URL: onIpv6(gateway.chatUrl),
+    };
+    try {
+      const models = await runFx(["models", "--json"], { cwd: root.workspace, env, timeoutMs: 30_000 });
+      expect(models.stderr).toBe("");
+      expect(models.code).toBe(0);
+      expect(JSON.parse(models.stdout).ids).toContain(MODEL);
+      expect(gateway.modelRequests.map((request) => request.headers.get("host"))).toEqual([`[::1]:${port}`]);
+
+      const result = await runFx(["ask", "--json", "--no-save", "hello over the IPv6 loopback address"], { cwd: root.workspace, env, timeoutMs: 30_000 });
+      expect(result.stderr).toBe("");
+      expect(result.code).toBe(0);
+      expect(parseAskJson(result.stdout).output).toContain("IPV6_LOOPBACK_GATEWAY_REPLY");
+      expect(gateway.requests.map((request) => request.headers.get("host"))).toEqual([`[::1]:${port}`]);
+    } finally {
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, 60_000);
+
   test("leading bang input reaches the gateway as an ordinary prompt", async () => {
     const root = createFixtureRoot("bang-prompt-routing");
     const trace = join(root.root, "trace.log"), stderr = join(root.root, "stderr.log");
@@ -1587,7 +1622,7 @@ describe("gateway stream lifecycle", () => {
     let session: TmuxSession | null = null;
     try {
       session = await TmuxSession.create({
-        cmd: FX_BIN, cwd: root.workspace, isolated: true, remainOnExit: true, width: 100, height: 30, stderrPath: stderr,
+        cmd: shellQuote(FX_BIN), cwd: root.workspace, isolated: true, remainOnExit: true, width: 100, height: 30, stderrPath: stderr,
         env: { ...fixtureEnv(root, gateway, trace), FX_PERMISSION_MODE: "auto", FX_DISABLE_KEYCHAIN: "1", FX_SOUND: "0", FX_AUTO_UPGRADE: "0" },
       });
       await session.waitForStableComposer(15_000);
@@ -5351,7 +5386,7 @@ describe("gateway stream lifecycle", () => {
         if (tmuxAvailable()) {
           const stderrPath = join(root.root, "tui-stderr.log");
           const tui = await TmuxSession.create({
-            cmd: `${FX_BIN} --resume last`,
+            cmd: `${shellQuote(FX_BIN)} --resume last`,
             cwd: root.workspace,
             env: fixtureEnv(root, gateway, join(root.root, "tui-trace.log")),
             stderrPath,
@@ -5523,6 +5558,13 @@ describe("gateway stream lifecycle", () => {
       // A line break other than LF ends the request's own clause.
       ["indonesian-carriage-return", "Terjemahkan ke bahasa Korea\rThe lockfile is broken again."],
       ["indonesian-line-separator", "Terjemahkan ke bahasa Korea\u2028Why is the lockfile broken again?"],
+      // A closing quote mark after the full stop ends the quoted English sentence.
+      ["indonesian-after-quoted-english", "'The lockfile is broken again.' Terjemahkan ke bahasa Korea."],
+      // A request in another script that quotes far more English than it holds.
+      [
+        "chinese-quoting-long-english",
+        "请把下面的内容翻译成韩语。The lockfile is broken again and the build fails when you run it, so please check what changed in the last commit and tell me why it broke.",
+      ],
     ] as const) {
       const root = createFixtureRoot(`response-language-${label}`);
       const gateway = startGateway(() => fakeGatewayFinalText(translated));
@@ -8818,7 +8860,8 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
     const pidPath = join(root.workspace, "active-command.pid");
     const command = [
       'trap "" TERM',
-      `printf "%s %s" "$$" "$PPID" > ${JSON.stringify(pidPath)}`,
+      // Written whole, so the poll below never reads an empty file.
+      `printf "%s %s" "$$" "$PPID" > ${JSON.stringify(`${pidPath}.$$.tmp`)} && mv ${JSON.stringify(`${pidPath}.$$.tmp`)} ${JSON.stringify(pidPath)}`,
       "while :; do sleep 1; done",
     ].join("; ");
     const gateway = startGateway(() =>
@@ -9755,7 +9798,7 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
 
         const compactionStderrPath = join(root.root, "compaction-stderr.log");
         tui = await TmuxSession.create({
-          cmd: `${FX_BIN} --resume ${sessionId}`,
+          cmd: `${shellQuote(FX_BIN)} --resume ${sessionId}`,
           cwd: root.workspace,
           env: fixtureEnv(root, gateway, tracePath),
           stderrPath: compactionStderrPath,
@@ -9882,7 +9925,7 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
 
         const resumedStderrPath = join(root.root, "resumed-stderr.log");
         tui = await TmuxSession.create({
-          cmd: `${FX_BIN} --resume ${sessionId}`,
+          cmd: `${shellQuote(FX_BIN)} --resume ${sessionId}`,
           cwd: root.workspace,
           env: fixtureEnv(root, gateway, tracePath),
           stderrPath: resumedStderrPath,
@@ -10062,7 +10105,7 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
           await tui.waitForPane(() => paneExitMatches(tui!.paneStatus(), 0), 15000);
           expect(readFileSync(stderrPath, "utf8")).toBe("");
           await tui.kill();
-          tui = await TmuxSession.create({ cmd: `${FX_BIN} --resume ${sessionId}`, cwd: root.workspace, env, stderrPath, remainOnExit: true });
+          tui = await TmuxSession.create({ cmd: `${shellQuote(FX_BIN)} --resume ${sessionId}`, cwd: root.workspace, env, stderrPath, remainOnExit: true });
           await tui.waitForPane((text) => hasEmptyComposer(text) && text.includes("WAITER_REPORT_NOTED"), 15000);
           expect(restartReport).toMatch(/\\"outcome\\":\\"cancelled\\"/);
           await tui.sendText("Continue without repeating cancelled work.");
@@ -11682,7 +11725,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
     let session: TmuxSession | null = null;
     try {
       session = await TmuxSession.create({
-        cmd: FX_BIN, cwd: root.workspace, isolated: true, remainOnExit: true, width: 120, height: 38, stderrPath: stderr,
+        cmd: shellQuote(FX_BIN), cwd: root.workspace, isolated: true, remainOnExit: true, width: 120, height: 38, stderrPath: stderr,
         env: { ...fixtureEnv(root, gateway, trace), FX_PERMISSION_MODE: "auto", FX_DISABLE_KEYCHAIN: "1", FX_SOUND: "0", FX_AUTO_UPGRADE: "0",
           FX_TRACE_SCOPES: "agent,tool,permission,subagent" },
       });
@@ -11781,7 +11824,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
     let session: TmuxSession | null = null;
     try {
       session = await TmuxSession.create({
-        cmd: FX_BIN, cwd: root.workspace, isolated: true, remainOnExit: true, width: 120, height: 38, stderrPath: stderr,
+        cmd: shellQuote(FX_BIN), cwd: root.workspace, isolated: true, remainOnExit: true, width: 120, height: 38, stderrPath: stderr,
         env: { ...fixtureEnv(root, gateway, trace), FX_PERMISSION_MODE: "yolo", FX_DISABLE_KEYCHAIN: "1", FX_SOUND: "0", FX_AUTO_UPGRADE: "0",
           FX_TRACE_SCOPES: "agent,tool,permission,subagent" },
       });

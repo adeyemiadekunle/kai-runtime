@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import pathlib
+import re
 import subprocess
 import tempfile
 import unittest
@@ -153,6 +154,7 @@ class DetectMacosNeedTests(unittest.TestCase):
 
         for path in (
             "scripts/detect-macos-need.sh",
+            "scripts/ci-diff-base.sh",
             "scripts/smoke-binary.sh",
             "tests/e2e/ci-run-files.sh",
             "tests/e2e/ci-shards.ts",
@@ -342,6 +344,31 @@ class MacosWorkflowConcurrencyTests(unittest.TestCase):
             "run_id": "9008",
             "head_repo": "contributor/fx",
             "repository": "vercel-labs/fx",
+            "state": "open",
+            "should_dispatch": False,
+        },
+        {
+            "name": "labeled ci:macos deleted fork",
+            "action": "labeled",
+            "label": "ci:macos",
+            "pr_number": "42",
+            "ref": "refs/pull/42/merge",
+            "run_id": "9010",
+            "head_repo": None,
+            "repository": "vercel-labs/fx",
+            "state": "open",
+            "should_dispatch": False,
+        },
+        {
+            "name": "labeled ci:macos on closed or merged PR",
+            "action": "labeled",
+            "label": "ci:macos",
+            "pr_number": "42",
+            "ref": "refs/pull/42/merge",
+            "run_id": "9011",
+            "head_repo": "vercel-labs/fx",
+            "repository": "vercel-labs/fx",
+            "state": "closed",
             "should_dispatch": False,
         },
     )
@@ -409,6 +436,7 @@ class MacosWorkflowConcurrencyTests(unittest.TestCase):
                     "github.event.action": case["action"],
                     "github.event.label.name": case["label"],
                     "github.event.pull_request.number": case["pr_number"],
+                    "github.event.pull_request.state": case.get("state", "open"),
                     "github.event.pull_request.head.repo.full_name": case.get("head_repo"),
                     "github.repository": case.get("repository"),
                     "github.ref": case["ref"],
@@ -418,17 +446,17 @@ class MacosWorkflowConcurrencyTests(unittest.TestCase):
                     raise AssertionError(f"unsupported identifier {name!r} in {expr!r}")
                 return mapping[name]
 
-            def parse_or() -> object:
-                left = parse_and()
+            def parse_or(branch_calls: set[str] | None = status_calls) -> object:
+                left = parse_and(branch_calls)
                 while (tok := peek()) == ("OP", "||"):
                     consume()
                     if truthy(left):
-                        # Short-circuit without skipping syntax validation? Evaluate
+                        # Short-circuit without skipping syntax validation: evaluate
                         # only when reachable; discard status calls from dead branches.
                         ignored_calls: set[str] = set()
                         parse_and(ignored_calls)
                     else:
-                        left = parse_and()
+                        left = parse_and(branch_calls)
                 return left
 
             def parse_and(branch_calls: set[str] | None = status_calls) -> object:
@@ -463,7 +491,7 @@ class MacosWorkflowConcurrencyTests(unittest.TestCase):
                     raise AssertionError(f"unexpected end of {expr!r}")
                 if tok[0] == "(":
                     consume("(")
-                    val = parse_or()
+                    val = parse_or(branch_calls)
                     consume(")")
                     return val
                 if tok[0] == "STR":
@@ -474,10 +502,10 @@ class MacosWorkflowConcurrencyTests(unittest.TestCase):
                         consume("(")
                         args: list[object] = []
                         if peek() != (")", ")"):
-                            args.append(parse_or())
+                            args.append(parse_or(branch_calls))
                             while peek() == (",", ","):
                                 consume(",")
-                                args.append(parse_or())
+                                args.append(parse_or(branch_calls))
                         consume(")")
                         if name == "always":
                             if branch_calls is not None:
@@ -526,7 +554,8 @@ class MacosWorkflowConcurrencyTests(unittest.TestCase):
         upstream_ok: bool = True,
     ) -> bool:
         status_calls: set[str] = set()
-        cond = bool(cls._eval_gha_value(raw_value, case, status_calls=status_calls))
+        expr = raw_value if "${{" in raw_value else f"${{{{ {raw_value} }}}}"
+        cond = bool(cls._eval_gha_value(expr, case, status_calls=status_calls))
         # GitHub Actions wraps `if:` in `success() && (...)` unless a status
         # check function such as `always()` is called.
         if not upstream_ok and "always" not in status_calls:
@@ -548,7 +577,7 @@ class MacosWorkflowConcurrencyTests(unittest.TestCase):
                 in_job = True
                 continue
             if in_job:
-                if line.startswith("  ") and not line.startswith("    "):
+                if not line.startswith("    "):
                     break
                 collected.append(line)
         return collected
@@ -621,6 +650,9 @@ class MacosWorkflowConcurrencyTests(unittest.TestCase):
 
     def test_f_label_workflow_dispatches_only_for_ci_macos_on_same_repo(self) -> None:
         lines = self._workflow_lines("macos-label.yml")
+        workflow_text = "\n".join(lines)
+        self.assertIn("  pull_request:", lines)
+        self.assertNotIn("pull_request_target", workflow_text)
         self.assertIn("    types: [labeled]", lines)
         self.assertIn("  actions: write", lines)
         self.assertIn("  contents: read", lines)
@@ -636,9 +668,90 @@ class MacosWorkflowConcurrencyTests(unittest.TestCase):
                 )
 
         dispatch_text = "\n".join(self._job_lines(lines, "dispatch"))
+        self.assertIn("GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}", dispatch_text)
+        self.assertIn("HEAD_REF: ${{ github.event.pull_request.head.ref }}", dispatch_text)
         self.assertIn("gh workflow run macos.yml", dispatch_text)
         self.assertIn("-R \"$GITHUB_REPOSITORY\"", dispatch_text)
         self.assertIn("--ref \"$HEAD_REF\"", dispatch_text)
+
+    def test_f2_every_label_triggered_workflow_runs_only_for_open_pull_requests(self) -> None:
+        # A label added to a closed or merged pull request must not start a run.
+        workflows = pathlib.Path(__file__).resolve().parents[2] / ".github" / "workflows"
+        labeled = re.compile(r"^    types: \[[^\]]*\blabeled\b[^\]]*\]$", re.M)
+        checked = []
+        for path in sorted(workflows.glob("*.yml")):
+            text = path.read_text()
+            if not labeled.search(text):
+                continue
+            lines = text.splitlines()
+            jobs_at = lines.index("jobs:")
+            job_ids = [m.group(1) for line in lines[jobs_at + 1 :] if (m := re.match(r"^  ([A-Za-z0-9_-]+):$", line))]
+            self.assertTrue(job_ids, path.name)
+            for job_id in job_ids:
+                job_text = "\n".join(self._job_lines(lines, job_id)).split("    steps:", 1)[0]
+                with self.subTest(workflow=path.name, job=job_id):
+                    self.assertIn("github.event.pull_request.state == 'open'", job_text)
+            checked.append(path.name)
+        self.assertIn("macos-label.yml", checked)
+        self.assertIn("tla-mods.yml", checked)
+
+    def test_g_eval_gha_value_discards_dead_branch_always_in_parens_and_args(self) -> None:
+        opened = self.CASES[0]
+        for expr in (
+            "${{ github.event.action == 'opened' || (github.event.action == 'reopened' || always()) }}",
+            "${{ github.event.action == 'synchronize' && (github.event.action == 'reopened' || always()) }}",
+            "${{ github.event.action == 'synchronize' && format('{0}', always()) }}",
+        ):
+            with self.subTest(expr=expr):
+                calls: set[str] = set()
+                _ = self._eval_gha_value(expr, opened, status_calls=calls)
+                self.assertEqual(set(), calls)
+                if "||" in expr and expr.startswith("${{ github.event.action == 'opened'"):
+                    self.assertFalse(self._eval_job_if(expr, opened, upstream_ok=False))
+
+        active_calls: set[str] = set()
+        self.assertTrue(
+            bool(
+                self._eval_gha_value(
+                    "${{ github.event.action == 'opened' && (github.event.action == 'reopened' || always()) }}",
+                    opened,
+                    status_calls=active_calls,
+                )
+            )
+        )
+        self.assertEqual({"always"}, active_calls)
+
+    def test_h_job_lines_stops_at_top_level_key_after_jobs(self) -> None:
+        lines = [
+            "jobs:",
+            "  detect:",
+            "    runs-on: ubuntu-24.04",
+            "    steps:",
+            "      - run: echo ok",
+            "env:",
+            "  GLOBAL_FLAG: '1'",
+        ]
+        self.assertEqual(
+            [
+                "    runs-on: ubuntu-24.04",
+                "    steps:",
+                "      - run: echo ok",
+            ],
+            self._job_lines(lines, "detect"),
+        )
+
+    def test_i_eval_job_if_evaluates_bare_expressions_without_brackets(self) -> None:
+        opened = self.CASES[0]
+        self.assertFalse(self._eval_job_if("github.event.action == 'synchronize'", opened, upstream_ok=True))
+        self.assertTrue(self._eval_job_if("github.event.action == 'opened'", opened, upstream_ok=True))
+        self.assertFalse(self._eval_job_if("github.event.action == 'opened'", opened, upstream_ok=False))
+        self.assertTrue(
+            self._eval_job_if(
+                "github.event.action == 'synchronize' || always()",
+                opened,
+                upstream_ok=False,
+            )
+        )
 
 
 if __name__ == "__main__":

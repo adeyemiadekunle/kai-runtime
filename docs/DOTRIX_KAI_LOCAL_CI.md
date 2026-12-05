@@ -239,3 +239,11 @@ This checkpoint integrates 587 more upstream commits. Its shared TLS loader keep
 - 128 TLS module and dependent unit tests passed. Five fake-provider or MCP HTTPS E2E tests passed, including an untrusted handshake refusal, successful absolute CA file and directory runs, and explicit rejection of unusable CA files.
 - Twelve local ACP checks, four project-configuration and hook E2E checks, and 35 mocked release-workflow tests passed. Live ACP cases were skipped.
 - No paid provider call, real OpenShell test or release was run for this checkpoint. Hosted checks and artifact-level Dotrix verification remain gates.
+
+## Fourth Kai upstream sync checkpoint: `a9c548a4`
+
+This checkpoint integrates 992 more upstream commits. It combines upstream's streamed ACP command output with Kai's live and historical shell metadata, keeps repository configuration gated, and preserves the fork's token/time stops and concurrent child limit. The existing release triggers and repository restrictions are unchanged; job timeouts satisfy the new upstream CI requirement.
+
+- Local macOS arm64: Zig build and formatting passed, as did 56 focused unit tests for CA handling, concurrent children, and saved session outcomes.
+- 11 TLS, eight ACP, and four project configuration and hook E2E tests passed against local fixtures.
+- Dotrix staging at `7b6c4f42` already recognizes the upstream ACP stop names `max_tokens`, `max_turn_requests`, and `refusal`; no change to the backend parser is required for these names. Verify the released artifact before changing the Dotrix cloud, native and SDK pins together.

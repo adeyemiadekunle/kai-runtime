@@ -551,7 +551,7 @@ const LoadCatalogStartupStateWithAuthModeFn = *const fn (Allocator, host.SecretS
 const LoadStartupStatusWithAuthModeFn = *const fn (Allocator, host.SecretStore, []const u8, usize, credentials.AuthMode) anyerror!app_lifecycle.StartupStatus;
 const EnvironMapFn = *const fn (?*anyopaque) ?*const std.process.Environ.Map;
 const ReadMaskedKeyFn = *const fn (?*anyopaque, Allocator, WriteFn, ?*anyopaque) anyerror![]u8;
-const SetupTerminalAvailableFn = *const fn (?*anyopaque) bool;
+const SetupTerminalAvailableFn = *const fn (?*anyopaque) error{TerminalHungUp}!bool;
 const LoginProviderChoice = union(enum) {
     no_terminal,
     cancelled,
@@ -1366,6 +1366,38 @@ const TokenPassLoginNotice = struct {
     }
 };
 
+const ProviderSwitchLoginNotice = struct {
+    line: ?[]u8 = null,
+
+    fn deinit(self: *ProviderSwitchLoginNotice, alloc: Allocator) void {
+        if (self.line) |line| alloc.free(line);
+        self.* = .{};
+    }
+
+    fn write(self: ProviderSwitchLoginNotice, deps: RunDeps) !void {
+        const line = self.line orelse return;
+        try writeStdout(deps, line);
+        try writeStdout(deps, "\n");
+    }
+};
+
+fn formatLoginProviderSwitchNotice(
+    alloc: Allocator,
+    previous_provider: model_provider.ProviderId,
+    target: model_provider.ProviderId,
+    selected_model: []const u8,
+) !?[]u8 {
+    if (previous_provider.eql(target)) return null;
+    const display_name = switch (target) {
+        .gateway, .codex, .grok, .google => provider_catalog.find(target).name,
+        .configured => target.label(),
+    };
+    return try alloc.print(
+        "New chats now use {s} with {s}. To go back, run fx provider {s}.",
+        .{ display_name, selected_model, previous_provider.label() },
+    );
+}
+
 const CliTeamCreditsTask = struct {
     alloc: Allocator,
     provider: gateway_provider.CreditsProvider,
@@ -1421,8 +1453,9 @@ fn activateProviderSelection(
     caller: ProviderActivationCaller,
     exact_source: ?credentials.Source,
     out_token_pass: ?*TokenPassLoginNotice,
+    out_switch_notice: ?*ProviderSwitchLoginNotice,
 ) !bool {
-    return activateProviderSelectionFallible(alloc, cfg, deps, target, caller, exact_source, out_token_pass) catch |err| {
+    return activateProviderSelectionFallible(alloc, cfg, deps, target, caller, exact_source, out_token_pass, out_switch_notice) catch |err| {
         switch (err) {
             error.CredentialStorageUnavailable,
             error.CredentialTemporarilyUnavailable,
@@ -1440,17 +1473,17 @@ fn activateProviderSelection(
     };
 }
 
-/// `FX_TRACE` and `FX_TRACE_LOG` keep a trace for the auth commands too, such
-/// as why a sign-in starts on the first team or whether a sign-out forgot the
-/// kept team. Without a working directory the command goes on without one.
-fn configureAuthCommandTrace(alloc: Allocator) void {
+/// `FX_TRACE` and `FX_TRACE_LOG` keep a trace for the auth commands, such as
+/// why a sign-in starts on the first team, and for `fx acp`, such as the frames
+/// it refuses. Without a working directory the command goes on without one.
+fn configureCommandTrace(alloc: Allocator) void {
     const workspace_root = io_mod.realpathAlloc(alloc, ".") catch return;
     defer alloc.free(workspace_root);
     debug_trace.configureFromEnv(alloc, workspace_root);
 }
 
 fn runProviderLogin(alloc: Allocator, cfg: Config, provider: model_provider.ProviderId) !void {
-    configureAuthCommandTrace(alloc);
+    configureCommandTrace(alloc);
     switch (provider) {
         .gateway => try login_flow.runLogin(alloc, cfg.gateway_provider.oauth_transport, cfg.url_opener),
         .codex => try chatgpt_oauth.runLogin(alloc, cfg.gateway_provider.oauth_transport, cfg.url_opener),
@@ -1486,6 +1519,7 @@ fn activateProviderSelectionFallible(
     caller: ProviderActivationCaller,
     exact_source: ?credentials.Source,
     out_token_pass: ?*TokenPassLoginNotice,
+    out_switch_notice: ?*ProviderSwitchLoginNotice,
 ) !bool {
     const workspace_root = try io_mod.realpathAlloc(alloc, ".");
     defer alloc.free(workspace_root);
@@ -1541,7 +1575,8 @@ fn activateProviderSelectionFallible(
         );
     defer if (prepared_credential) |*credential| credential.deinit(alloc);
 
-    const already_selected = (settings.provider orelse @as(model_provider.ProviderId, .gateway)).eql(target);
+    const previous_provider: model_provider.ProviderId = settings.provider orelse .gateway;
+    const already_selected = previous_provider.eql(target);
     // A selected provider without a persisted model still needs one chosen
     // below; FX_MODEL only covers a single run, so it does not count here.
     const has_persisted_model = if (config_runtime.selectProviderModel(cfg.default_model, &settings, target, null)) |_| true else |_| false;
@@ -1692,6 +1727,9 @@ fn activateProviderSelectionFallible(
             return false;
         },
         .outcome => {},
+    }
+    if (out_switch_notice) |dest| {
+        dest.line = try formatLoginProviderSwitchNotice(alloc, previous_provider, target, selected_model);
     }
     if (out_token_pass) |dest| {
         if (target == .gateway and credential != null) {
@@ -1901,6 +1939,9 @@ fn runNonInteractiveWithDeps(
                 },
             };
             defer acp_opts.deinit(alloc);
+            // `--log-file` wins over FX_TRACE, FX_TRACE_LOG and FX_TRACE_STDERR:
+            // the server opens it, and the trace can be set up only once.
+            if (acp_opts.log_file == null) configureCommandTrace(alloc);
             try cfg.acp_runner.run(alloc, .{
                 .auth_mode = cfg.auth_mode,
                 .default_model = cfg.default_model,
@@ -1976,6 +2017,8 @@ fn runNonInteractiveWithDeps(
             };
             var token_pass_notice: TokenPassLoginNotice = .{};
             defer token_pass_notice.deinit(alloc);
+            var switch_notice: ProviderSwitchLoginNotice = .{};
+            defer switch_notice.deinit(alloc);
             if (!try activateProviderSelection(
                 alloc,
                 cfg,
@@ -1984,6 +2027,7 @@ fn runNonInteractiveWithDeps(
                 .provider_login,
                 if (login_provider == .gateway) .fx_login else null,
                 if (login_provider == .gateway) &token_pass_notice else null,
+                &switch_notice,
             )) return .handled_failure;
             retryKeptSignOuts(alloc, cfg, deps, login_provider);
             switch (login_provider) {
@@ -2002,6 +2046,7 @@ fn runNonInteractiveWithDeps(
                 .google => unreachable,
                 .configured => try writeStdout(deps, "Custom connections configure auth in ~/.fx/settings.json.\n"),
             }
+            try switch_notice.write(deps);
             return .handled_success;
         },
         .logout => |rest| {
@@ -2019,7 +2064,7 @@ fn runNonInteractiveWithDeps(
                 try writeHostManagedAuthResult(deps);
                 return .handled_success;
             }
-            configureAuthCommandTrace(alloc);
+            configureCommandTrace(alloc);
             // Preserve the original `fx logout` behavior for scripts and users.
             const login_provider = logout_args.provider orelse .gateway;
             if (login_provider == .codex) {
@@ -2132,7 +2177,7 @@ fn runNonInteractiveWithDeps(
                 try writeHostManagedAuthResult(deps);
                 return .handled_success;
             }
-            configureAuthCommandTrace(alloc);
+            configureCommandTrace(alloc);
             var validation_context = CliTeamValidationContext{ .alloc = alloc, .cfg = &cfg };
             login_flow.runTeams(
                 alloc,
@@ -2157,6 +2202,8 @@ fn runNonInteractiveWithDeps(
             };
             var token_pass_notice: TokenPassLoginNotice = .{};
             defer token_pass_notice.deinit(alloc);
+            var switch_notice: ProviderSwitchLoginNotice = .{};
+            defer switch_notice.deinit(alloc);
             if (!try activateProviderSelection(
                 alloc,
                 cfg,
@@ -2165,11 +2212,13 @@ fn runNonInteractiveWithDeps(
                 .provider_login,
                 .fx_login,
                 &token_pass_notice,
+                &switch_notice,
             )) return .handled_failure;
             if (token_pass_notice.line) |line| {
                 try writeStdout(deps, line);
                 try writeStdout(deps, "\n");
             }
+            try switch_notice.write(deps);
             return .handled_success;
         },
         .provider => |rest| {
@@ -2181,7 +2230,7 @@ fn runNonInteractiveWithDeps(
                 try writeStderr(deps, "fx provider: expected gateway, codex, grok, google, or a configured name\n");
                 return usage_failure;
             };
-            const activated = activateProviderSelection(alloc, cfg, deps, target, .provider_command, null, null) catch |err| switch (err) {
+            const activated = activateProviderSelection(alloc, cfg, deps, target, .provider_command, null, null, null) catch |err| switch (err) {
                 error.UnknownConfiguredProvider => return usage_failure,
                 else => return err,
             };
@@ -2872,7 +2921,7 @@ fn runPasteSetup(
         try writePasteFailure(alloc, deps, command, "stored API keys are disabled by FX_DISABLE_KEYCHAIN");
         return false;
     }
-    if (!deps.setup_terminal_available(deps.setup_ctx)) {
+    if (!try deps.setup_terminal_available(deps.setup_ctx)) {
         try writePasteFailure(alloc, deps, command, "an interactive terminal is required to paste an API key");
         return false;
     }
@@ -2921,14 +2970,15 @@ fn writePasteFailure(alloc: Allocator, deps: RunDeps, command: []const u8, probl
 }
 
 fn runGooglePlanLogin(alloc: Allocator, cfg: Config, deps: RunDeps) !RunResult {
-    configureAuthCommandTrace(alloc);
+    configureCommandTrace(alloc);
     const email = runGoogleLoginAttempt(alloc, cfg, deps, false) catch |err| switch (err) {
         error.GoogleScopeMissing => blk: {
-            try writeStderr(deps, "Google did not grant permission to run Gemini models on your Google AI Pro or Ultra plan.\n");
-            if (!deps.setup_terminal_available(deps.setup_ctx) or !promptYesNoConsentRetry(deps)) {
-                if (!deps.setup_terminal_available(deps.setup_ctx)) {
-                    try writeStderr(deps, "Run fx login google to try again.\n");
-                }
+            try writeStderr(deps, "Google did not grant permission to run Gemini models on your Google AI Ultra plan.\n");
+            if (!try deps.setup_terminal_available(deps.setup_ctx)) {
+                try writeStderr(deps, "Run fx login google to try again.\n");
+                return .handled_failure;
+            }
+            if (!try promptYesNoConsentRetry(deps)) {
                 return .handled_failure;
             }
             break :blk runGoogleLoginAttempt(alloc, cfg, deps, true) catch |retry_err| {
@@ -2939,6 +2989,8 @@ fn runGooglePlanLogin(alloc: Allocator, cfg: Config, deps: RunDeps) !RunResult {
     };
     defer alloc.free(email);
 
+    var switch_notice: ProviderSwitchLoginNotice = .{};
+    defer switch_notice.deinit(alloc);
     if (!try activateProviderSelection(
         alloc,
         cfg,
@@ -2947,16 +2999,18 @@ fn runGooglePlanLogin(alloc: Allocator, cfg: Config, deps: RunDeps) !RunResult {
         .provider_login,
         .google_subscription,
         null,
+        &switch_notice,
     )) return .handled_failure;
     retryKeptSignOuts(alloc, cfg, deps, .google);
 
-    const line = try alloc.print("Google AI Pro or Ultra plan connected ({f}).\n", .{text_utils.terminalSafe(email)});
+    const line = try alloc.print("Google AI Ultra plan connected ({f}).\n", .{text_utils.terminalSafe(email)});
     defer alloc.free(line);
     try writeStdout(deps, line);
     try writeStdout(
         deps,
         "Requests follow the Gemini API Unpaid Services Terms: https://ai.google.dev/gemini-api/terms#unpaid-services\n",
     );
+    try switch_notice.write(deps);
     return .handled_success;
 }
 
@@ -2970,6 +3024,7 @@ fn runGoogleLoginAttempt(alloc: Allocator, cfg: Config, _: RunDeps, force_consen
 }
 
 fn handleGoogleLoginError(alloc: Allocator, deps: RunDeps, err: anyerror) !RunResult {
+    if (isTerminalOrOutputGone(err)) return err;
     switch (err) {
         error.Interrupted => return .{ .handled_exit = 130 },
         error.GoogleAccessDenied => {
@@ -2986,7 +3041,7 @@ fn handleGoogleLoginError(alloc: Allocator, deps: RunDeps, err: anyerror) !RunRe
         error.GoogleScopeMissing => {
             try writeStderr(
                 deps,
-                "Google did not grant permission to run Gemini models on your Google AI Pro or Ultra plan. Run fx login google to try again.\n",
+                "Google did not grant permission to run Gemini models on your Google AI Ultra plan. Run fx login google to try again.\n",
             );
             return .handled_failure;
         },
@@ -3012,11 +3067,26 @@ fn handleGoogleLoginError(alloc: Allocator, deps: RunDeps, err: anyerror) !RunRe
     }
 }
 
-fn promptYesNoConsentRetry(deps: RunDeps) bool {
-    writeStderr(deps, "Retry sign-in and ask for permission again? [y/N] ") catch return false;
+fn promptYesNoConsentRetry(deps: RunDeps) !bool {
+    return promptYesNoConsentRetryFromFd(deps, std.posix.STDIN_FILENO);
+}
+
+fn promptYesNoConsentRetryFromFd(deps: RunDeps, fd: std.posix.fd_t) !bool {
+    // A closed stderr pipe ends the command as an output reader gone (exit 141). Only this prompt
+    // needs BrokenPipe here, so isTerminalOrOutputGone stays as its other callers expect.
+    writeStderr(deps, "Retry sign-in and ask for permission again? [y/N] ") catch |err| {
+        if (isTerminalOrOutputGone(err) or err == error.BrokenPipe) return err;
+        return false;
+    };
     var buf: [64]u8 = undefined;
-    const read_len = std.posix.read(std.posix.STDIN_FILENO, &buf) catch return false;
-    if (read_len == 0) return false;
+    const read_len = std.posix.read(fd, &buf) catch |err| {
+        if (ui_terminal.terminalGone(fd, err)) return error.TerminalHungUp;
+        return false;
+    };
+    if (read_len == 0) {
+        if (ui_terminal.terminalInputGone(fd)) return error.TerminalHungUp;
+        return false;
+    }
     const line_end = std.mem.findScalar(u8, buf[0..read_len], '\n') orelse read_len;
     const trimmed = std.mem.trim(u8, buf[0..line_end], " \t\r\n");
     return std.ascii.eqlIgnoreCase(trimmed, "y") or std.ascii.eqlIgnoreCase(trimmed, "yes");
@@ -3029,7 +3099,7 @@ fn storeGeminiInteractiveDefault(_: ?*anyopaque) host.SecretStoreWriteError!bool
 /// Reads a Gemini API key with the same choice as the AI Gateway paste: the
 /// Keychain prompt when it stores the key, otherwise the hidden input here.
 fn runGeminiPasteSetup(alloc: Allocator, deps: RunDeps, command: []const u8) !bool {
-    if (!deps.setup_terminal_available(deps.setup_ctx)) {
+    if (!try deps.setup_terminal_available(deps.setup_ctx)) {
         try writePasteFailure(alloc, deps, command, "an interactive terminal is required to paste an API key");
         return false;
     }
@@ -3107,15 +3177,21 @@ fn runGoogleLogout(alloc: Allocator, cfg: Config, deps: RunDeps, disconnect: boo
         try writeStderr(deps, "fx logout: failed to durably remove saved Gemini API key\n");
         return .handled_failure;
     };
-    if (plan_deleted) try writeStdout(deps, "Signed out of Google AI Pro or Ultra plan on this device.\n");
+    if (plan_deleted) try writeStdout(deps, "Signed out of Google AI Ultra plan on this device.\n");
     if (key_deleted) try writeStdout(deps, "Signed out of Google.\n");
     if (!plan_deleted and !key_deleted) try writeStdout(deps, "No Google API key found.\n");
     return .handled_success;
 }
 
-fn setupTerminalAvailableDefault(_: ?*anyopaque) bool {
-    return std.c.isatty(std.posix.STDIN_FILENO) != 0 and
-        std.c.isatty(std.posix.STDERR_FILENO) != 0;
+/// Whether stdin and stderr are terminals a key can be pasted into. A
+/// terminal that hung up is an error, so the command ends quietly instead of
+/// saying it needs a terminal.
+fn setupTerminalAvailableDefault(_: ?*anyopaque) error{TerminalHungUp}!bool {
+    ui_terminal.requireTerminals(std.posix.STDIN_FILENO, std.posix.STDERR_FILENO) catch |err| switch (err) {
+        error.NotATerminal => return false,
+        error.TerminalHungUp => return error.TerminalHungUp,
+    };
+    return true;
 }
 
 fn readMaskedKeyDefault(
@@ -3178,12 +3254,7 @@ const MaskedKeyRawMode = struct {
     }
 
     fn enableFds(stdin_fd: std.posix.fd_t, stderr_fd: std.posix.fd_t) !MaskedKeyRawMode {
-        if (std.c.isatty(stdin_fd) == 0 or
-            std.c.isatty(stderr_fd) == 0)
-        {
-            if (ui_terminal.terminalInputGone(stdin_fd)) return error.TerminalHungUp;
-            return error.NotATerminal;
-        }
+        try ui_terminal.requireTerminals(stdin_fd, stderr_fd);
 
         var self: MaskedKeyRawMode = .{ .stdin_fd = stdin_fd };
         self.original = io_mod.tcgetattr(stdin_fd) catch |err| {
@@ -3214,10 +3285,7 @@ const MaskedKeyRawMode = struct {
             raw.cc[vmin_idx] = 1;
             raw.cc[vtime_idx] = 0;
         }
-        io_mod.tcsetattr(stdin_fd, .FLUSH, raw) catch |err| {
-            if (ui_terminal.terminalInputGone(stdin_fd)) return error.TerminalHungUp;
-            return err;
-        };
+        try ui_terminal.tcsetattrOrHangUp(stdin_fd, .FLUSH, raw);
         self.active = true;
         return self;
     }
@@ -3578,6 +3646,8 @@ fn runModVerbs(alloc: Allocator, rest: []const [:0]const u8, deps: RunDeps) !Run
     var err_buffer: [512]u8 = undefined;
     var out: DepsWriter = .init(deps, .stdout, &out_buffer);
     var err: DepsWriter = .init(deps, .stderr, &err_buffer);
+    // An error message after stdout hung up would show after the hang-up.
+    err.quiet_after = &out;
     const code = mod_verbs.run(.{
         .gpa = alloc,
         .out = &out.interface,
@@ -3585,6 +3655,8 @@ fn runModVerbs(alloc: Allocator, rest: []const [:0]const u8, deps: RunDeps) !Run
         .surface = .cli,
         .home = home,
     }, args);
+    // A stream that hung up ends the command as a hang-up, whatever the verb reported.
+    if (out.hungUp() or err.hungUp()) return error.TerminalHungUp;
     return switch (code) {
         0 => .handled_success,
         1 => .handled_failure,
@@ -3609,6 +3681,8 @@ fn runMcpVerbs(alloc: Allocator, rest: []const [:0]const u8, cfg: Config, deps: 
     var err_buffer: [512]u8 = undefined;
     var out: DepsWriter = .init(deps, .stdout, &out_buffer);
     var err: DepsWriter = .init(deps, .stderr, &err_buffer);
+    // An error message after stdout hung up would show after the hang-up.
+    err.quiet_after = &out;
     var hosts: CliMcpHosts = .{ .alloc = alloc, .cfg = cfg, .workspace_root = workspace_root };
     const wait_line: LogoutWaitLine = .{ .deps = deps, .text = LogoutWaitLine.mcp_kept };
     const code = mcp_verbs.run(.{
@@ -3658,6 +3732,10 @@ const DepsWriter = struct {
     interface: std.Io.Writer,
     /// The error the stream failed with, which `std.Io.Writer` cannot carry.
     failure: ?anyerror = null,
+    /// The stream whose hang-up ends the command: once it hung up, this one
+    /// drops what it is given, so nothing shows after the hang-up
+    /// (`tests/tla/cli_hangup/CliHangup.tla` `GoneIsQuiet`).
+    quiet_after: ?*const DepsWriter = null,
 
     /// Whether the stream failed because its terminal hung up, which the caller
     /// ends quietly, as `commandFailure` does.
@@ -3672,6 +3750,10 @@ const DepsWriter = struct {
 
     fn emit(self: *DepsWriter, bytes: []const u8) std.Io.Writer.Error!void {
         if (bytes.len == 0) return;
+        if (self.quiet_after) |other| if (other.hungUp()) {
+            debug_trace.logf("cli", "dropped {d} bytes of {s}: its terminal partner hung up", .{ bytes.len, @tagName(self.stream) });
+            return;
+        };
         const written = switch (self.stream) {
             .stdout => writeStdout(self.deps, bytes),
             .stderr => writeStderr(self.deps, bytes),
@@ -3703,6 +3785,31 @@ fn writeStdoutHungUp(_: ?*anyopaque, _: []const u8) anyerror!void {
 
 fn writeStdoutBrokenPipe(_: ?*anyopaque, _: []const u8) anyerror!void {
     return error.BrokenPipe;
+}
+
+const StderrRecorder = struct {
+    bytes: usize = 0,
+
+    fn write(ctx: ?*anyopaque, bytes: []const u8) anyerror!void {
+        const self: *StderrRecorder = @ptrCast(@alignCast(ctx.?));
+        self.bytes += bytes.len;
+    }
+};
+
+test "a deps writer drops its bytes once the stream it is quiet after hung up" {
+    var recorder: StderrRecorder = .{};
+    var out_buffer: [64]u8 = undefined;
+    var err_buffer: [64]u8 = undefined;
+    var out: DepsWriter = .init(.{ .write_stdout = writeStdoutHungUp, .stderr_ctx = &recorder, .write_stderr = StderrRecorder.write }, .stdout, &out_buffer);
+    var err: DepsWriter = .init(.{ .write_stdout = writeStdoutHungUp, .stderr_ctx = &recorder, .write_stderr = StderrRecorder.write }, .stderr, &err_buffer);
+    err.quiet_after = &out;
+
+    try err.emit("before");
+    try std.testing.expectEqual(@as(usize, 6), recorder.bytes);
+    try std.testing.expectError(error.WriteFailed, out.emit("listing"));
+    try err.emit("fx mod: something went wrong\n");
+    try std.testing.expectEqual(@as(usize, 6), recorder.bytes);
+    try std.testing.expect(err.failure == null);
 }
 
 test "a deps writer whose terminal hung up keeps the hang-up for its caller" {
@@ -4046,7 +4153,7 @@ fn permissionRulesForSnapshot(alloc: Allocator, active_rules: anytype) !types.Pe
 }
 
 /// One detail per id when the provider described its models, by the same capability merge a
-/// session uses for its effort and speed options; Ultrafast is a Gateway-only lane. Empty when
+/// session uses for its effort and speed options; Ultrafast follows `model_capabilities.ultrafastSupported`. Empty when
 /// there are no entries. Names borrow from `entries`. Caller frees the returned slice.
 fn modelDetails(
     alloc: Allocator,
@@ -4069,7 +4176,7 @@ fn modelDetails(
             .name = if (entry) |found| found.name else null,
             .efforts = capabilities.reasoning_efforts,
             .fast = capabilities.supports_fast_mode,
-            .ultrafast = provider == .gateway and capabilities.supports_ultrafast_mode,
+            .ultrafast = model_capabilities.ultrafastSupported(capabilities, provider, id),
         };
     }
     return details;
@@ -7622,6 +7729,37 @@ test "login google --api-key refuses without a terminal and saves nothing" {
     try std.testing.expect((try gemini_api_key.load(alloc)) == null);
 }
 
+test "login --api-key on a terminal that hung up ends quietly and saves nothing" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    var environ = std.process.Environ.Map.init(alloc);
+    defer environ.deinit();
+    try putGeminiTestHome(&environ, home);
+    defer io_mod.resetEnvironForTest();
+
+    for ([_][]const [:0]const u8{
+        &.{ "login", "--api-key" },
+        &.{ "login", "google", "--api-key" },
+    }) |args| {
+        var capture = CaptureOutput.init(alloc);
+        defer capture.deinit();
+        capture.setup_terminal_hung_up = true;
+        var cfg = testConfig();
+        cfg.secret_store = capture.secretStore();
+
+        try std.testing.expectError(error.TerminalHungUp, runIfRequestedWithDeps(alloc, args, cfg, capture.deps()));
+        try std.testing.expectEqualStrings("", capture.stderr.written());
+        try std.testing.expectEqualStrings("", capture.stdout.written());
+        try std.testing.expectEqual(@as(usize, 0), capture.setup_store_calls);
+        try std.testing.expectEqual(@as(usize, 0), capture.gemini_interactive_calls);
+        try std.testing.expectEqual(@as(usize, 0), capture.setup_read_calls);
+    }
+    try std.testing.expect((try gemini_api_key.load(alloc)) == null);
+}
+
 test "login google without --api-key exits 1 when the build has no Google client secret" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -8403,10 +8541,11 @@ test "runIfRequested models json describes each model from its catalog entry" {
 
     const result = try runIfRequestedWithDeps(std.testing.allocator, &.{ @constCast("models"), @constCast("--json") }, cfg, deps);
     try std.testing.expectEqual(RunResult.handled_success, result);
+    // The entry has the Ultrafast tier, but fx sends Ultrafast only to `openai/` models, so it is not offered.
     try std.testing.expectEqualStrings(
         "{\"kind\":\"models\",\"count\":1,\"shown_count\":1,\"more_count\":0,\"private_models_hidden\":false," ++
             "\"ids\":[\"private/blue-hornbill\"],\"models\":[{\"id\":\"private/blue-hornbill\",\"name\":\"Blue Hornbill\"," ++
-            "\"efforts\":[\"low\",\"high\"],\"fast\":true,\"ultrafast\":true}]}\n",
+            "\"efforts\":[\"low\",\"high\"],\"fast\":true,\"ultrafast\":false}]}\n",
         capture.stdout.written(),
     );
 }
@@ -8443,6 +8582,17 @@ test "modelDetails lets the catalog entry decide and keeps Ultrafast to the Gate
     const codex = try modelDetails(std.testing.allocator, &ids, &entries, bundle, .codex);
     defer std.testing.allocator.free(codex);
     try std.testing.expect(!codex[0].ultrafast);
+
+    // fx sends Ultrafast only to `openai/` models, so another catalog entry with the tier does not offer it.
+    const off_route_entries = [_]model_catalog.ModelCatalogEntry{.{
+        .id = @constCast("partner/gpt-6-astra"),
+        .model_type = @constCast("language"),
+        .supports_ultrafast_mode = true,
+    }};
+    const off_route_ids = [_][]const u8{"partner/gpt-6-astra"};
+    const off_route = try modelDetails(std.testing.allocator, &off_route_ids, &off_route_entries, bundle, .gateway);
+    defer std.testing.allocator.free(off_route);
+    try std.testing.expect(!off_route[0].ultrafast);
 
     const undescribed = try modelDetails(std.testing.allocator, &ids, &.{}, bundle, .gateway);
     try std.testing.expectEqual(@as(usize, 0), undescribed.len);
@@ -8678,6 +8828,7 @@ const CaptureOutput = struct {
     setup_interactive_store: bool = false,
     setup_store_disabled: bool = false,
     setup_terminal: bool = true,
+    setup_terminal_hung_up: bool = false,
     gemini_interactive: bool = false,
     gemini_interactive_calls: usize = 0,
     login_choice: LoginProviderChoice = .no_terminal,
@@ -8733,8 +8884,9 @@ fn captureStderr(ctx: ?*anyopaque, text: []const u8) !void {
     try capture.stderr.writer.writeAll(text);
 }
 
-fn captureSetupTerminalAvailable(ctx: ?*anyopaque) bool {
+fn captureSetupTerminalAvailable(ctx: ?*anyopaque) error{TerminalHungUp}!bool {
     const capture: *CaptureOutput = @ptrCast(@alignCast(ctx.?));
+    if (capture.setup_terminal_hung_up) return error.TerminalHungUp;
     return capture.setup_terminal;
 }
 
@@ -9114,6 +9266,117 @@ fn ownedCreditsErrorSnapshot(alloc: Allocator, message: []const u8) output_contr
     return .{ .err_message = alloc.dupe(u8, message) catch null };
 }
 
+test "formatLoginProviderSwitchNotice formats cross-provider switches and returns null when unchanged" {
+    const alloc = std.testing.allocator;
+
+    const google_notice = (try formatLoginProviderSwitchNotice(alloc, .gateway, .google, "gemini-4-hydrogen")).?;
+    defer alloc.free(google_notice);
+    try std.testing.expectEqualStrings(
+        "New chats now use Google with gemini-4-hydrogen. To go back, run fx provider gateway.",
+        google_notice,
+    );
+
+    const codex_notice = (try formatLoginProviderSwitchNotice(alloc, .gateway, .codex, "gpt-5.6-sol")).?;
+    defer alloc.free(codex_notice);
+    try std.testing.expectEqualStrings(
+        "New chats now use Codex with gpt-5.6-sol. To go back, run fx provider gateway.",
+        codex_notice,
+    );
+
+    const grok_notice = (try formatLoginProviderSwitchNotice(alloc, .codex, .grok, "grok-4.20")).?;
+    defer alloc.free(grok_notice);
+    try std.testing.expectEqualStrings(
+        "New chats now use Grok with grok-4.20. To go back, run fx provider codex.",
+        grok_notice,
+    );
+
+    const gateway_notice = (try formatLoginProviderSwitchNotice(alloc, .google, .gateway, "spacexai/grok-4.7")).?;
+    defer alloc.free(gateway_notice);
+    try std.testing.expectEqualStrings(
+        "New chats now use Vercel AI Gateway with spacexai/grok-4.7. To go back, run fx provider google.",
+        gateway_notice,
+    );
+
+    try std.testing.expectEqual(@as(?[]u8, null), try formatLoginProviderSwitchNotice(alloc, .google, .google, "gemini-4-hydrogen"));
+    try std.testing.expectEqual(@as(?[]u8, null), try formatLoginProviderSwitchNotice(alloc, .gateway, .gateway, "spacexai/grok-4.7"));
+}
+
+test "activateProviderSelection reports switch notice when switching back to gateway from google and omits when unchanged" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    var environ = std.process.Environ.Map.init(alloc);
+    defer environ.deinit();
+    try putGeminiTestHome(&environ, home);
+    try environ.put("AI_GATEWAY_API_KEY", "test-gw-key");
+    defer io_mod.resetEnvironForTest();
+
+    try tmp.dir.createDirPath(std.testing.io, ".fx");
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = ".fx/settings.json",
+        .data = "{\"provider\":\"google\"}\n",
+        .flags = .{ .permissions = .fromMode(0o600) },
+    });
+
+    const FakeGatewayCatalog = struct {
+        fn fetch(
+            _: ?*anyopaque,
+            a: Allocator,
+            _: model_catalog.FetchInput,
+        ) Allocator.Error!model_catalog.ProviderResult {
+            var entries: std.ArrayList(model_catalog.ModelCatalogEntry) = .empty;
+            errdefer model_catalog.freeModelCatalog(a, &entries);
+            try entries.append(a, .{
+                .id = try a.dupe(u8, "spacexai/grok-4.7"),
+                .model_type = try a.dupe(u8, "language"),
+            });
+            return .{ .catalog = entries };
+        }
+    };
+
+    var cfg = testConfig();
+    var providers = provider_set.gateway_only(test_builtin_gateway.provider_bundle);
+    providers.gateway.model_catalog = .{ .fetch_fn = FakeGatewayCatalog.fetch };
+    cfg.provider_set = providers;
+
+    var capture1 = CaptureOutput.init(alloc);
+    defer capture1.deinit();
+    var notice1: ProviderSwitchLoginNotice = .{};
+    defer notice1.deinit(alloc);
+    try std.testing.expect(try activateProviderSelection(
+        alloc,
+        cfg,
+        capture1.deps(),
+        .gateway,
+        .provider_login,
+        null,
+        null,
+        &notice1,
+    ));
+    try std.testing.expectEqualStrings(
+        "New chats now use Vercel AI Gateway with spacexai/grok-4.7. To go back, run fx provider google.",
+        notice1.line.?,
+    );
+
+    var capture2 = CaptureOutput.init(alloc);
+    defer capture2.deinit();
+    var notice2: ProviderSwitchLoginNotice = .{};
+    defer notice2.deinit(alloc);
+    try std.testing.expect(try activateProviderSelection(
+        alloc,
+        cfg,
+        capture2.deps(),
+        .gateway,
+        .provider_login,
+        null,
+        null,
+        &notice2,
+    ));
+    try std.testing.expectEqual(@as(?[]u8, null), notice2.line);
+}
+
 extern "c" fn posix_openpt(flags: c_int) c_int;
 extern "c" fn grantpt(fd: c_int) c_int;
 extern "c" fn unlockpt(fd: c_int) c_int;
@@ -9173,4 +9436,88 @@ test "FXC-2126: runGeminiPasteSetup propagates TerminalHungUp from read_masked_k
     d.read_masked_key = readMaskedKeyHangup;
 
     try std.testing.expectError(error.TerminalHungUp, runGeminiPasteSetup(alloc, d, "fx login google"));
+}
+
+fn writeOutputReaderGone(_: ?*anyopaque, _: []const u8) !void {
+    return error.OutputReaderGone;
+}
+
+fn writeUnexpected(_: ?*anyopaque, _: []const u8) !void {
+    return error.Unexpected;
+}
+
+test "FXC-2271: handleGoogleLoginError propagates terminal gone errors and preserves non-gone messages" {
+    const alloc = std.testing.allocator;
+    var cap = CaptureOutput.init(alloc);
+    defer cap.deinit();
+    const d = cap.deps();
+
+    try std.testing.expectError(error.TerminalHungUp, handleGoogleLoginError(alloc, d, error.TerminalHungUp));
+    try std.testing.expectError(error.TerminalInputClosed, handleGoogleLoginError(alloc, d, error.TerminalInputClosed));
+    try std.testing.expectError(error.OutputReaderGone, handleGoogleLoginError(alloc, d, error.OutputReaderGone));
+    try std.testing.expectEqualStrings("", cap.stderr.written());
+
+    try std.testing.expectEqual(RunResult{ .handled_exit = 130 }, try handleGoogleLoginError(alloc, d, error.Interrupted));
+    try std.testing.expectEqual(RunResult.handled_failure, try handleGoogleLoginError(alloc, d, error.GoogleAccessDenied));
+    try std.testing.expect(std.mem.find(u8, cap.stderr.written(), "Sign-in was canceled.") != null);
+    try std.testing.expectEqual(RunResult.handled_failure, try handleGoogleLoginError(alloc, d, error.Unexpected));
+}
+
+test "FXC-2271: promptYesNoConsentRetry propagates OutputReaderGone on write and keeps non-gone failure false" {
+    const alloc = std.testing.allocator;
+    var cap = CaptureOutput.init(alloc);
+    defer cap.deinit();
+
+    var gone_deps = cap.deps();
+    gone_deps.write_stderr = writeOutputReaderGone;
+    try std.testing.expectError(error.OutputReaderGone, promptYesNoConsentRetry(gone_deps));
+
+    var other_deps = cap.deps();
+    other_deps.write_stderr = writeUnexpected;
+    try std.testing.expectEqual(false, try promptYesNoConsentRetry(other_deps));
+
+    if (comptime builtin.target.os.tag != .windows and builtin.link_libc) {
+        const closed_pipe = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true });
+        _ = std.c.close(closed_pipe[1]);
+        defer _ = std.c.close(closed_pipe[0]);
+        try std.testing.expectEqual(false, try promptYesNoConsentRetryFromFd(cap.deps(), closed_pipe[0]));
+
+        const yes_pipe = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true });
+        defer _ = std.c.close(yes_pipe[0]);
+        const write_file: std.Io.File = .{ .handle = yes_pipe[1], .flags = .{ .nonblocking = false } };
+        try write_file.writeStreamingAll(io_mod.getIo(), "yes\n");
+        _ = std.c.close(yes_pipe[1]);
+        try std.testing.expectEqual(true, try promptYesNoConsentRetryFromFd(cap.deps(), yes_pipe[0]));
+    }
+}
+
+fn writeBrokenPipe(_: ?*anyopaque, _: []const u8) !void {
+    return error.BrokenPipe;
+}
+
+test "FXC-2465: promptYesNoConsentRetry propagates BrokenPipe and OutputReaderGone from the stderr write" {
+    const alloc = std.testing.allocator;
+    var cap = CaptureOutput.init(alloc);
+    defer cap.deinit();
+
+    var broken_deps = cap.deps();
+    broken_deps.write_stderr = writeBrokenPipe;
+    try std.testing.expectError(error.BrokenPipe, promptYesNoConsentRetry(broken_deps));
+
+    var gone_deps = cap.deps();
+    gone_deps.write_stderr = writeOutputReaderGone;
+    try std.testing.expectError(error.OutputReaderGone, promptYesNoConsentRetry(gone_deps));
+}
+
+test "FXC-2465: promptYesNoConsentRetryFromFd returns TerminalHungUp on a closed pty on every platform" {
+    const shell_runtime = @import("../../ui/shell_runtime.zig");
+    if (comptime builtin.target.os.tag == .windows or !builtin.link_libc) return error.SkipZigTest;
+    if (!shell_runtime.supports_test_pty) return error.SkipZigTest;
+
+    var cap = CaptureOutput.init(std.testing.allocator);
+    defer cap.deinit();
+    const pty = try shell_runtime.TestPty.open();
+    defer _ = std.c.close(pty.slave);
+    _ = std.c.close(pty.master);
+    try std.testing.expectError(error.TerminalHungUp, promptYesNoConsentRetryFromFd(cap.deps(), pty.slave));
 }

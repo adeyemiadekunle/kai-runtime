@@ -23,6 +23,8 @@ import {
   startFakeGateway,
   TmuxSession,
   tmuxAvailable,
+  turnSettled,
+  shellQuote,
 } from "./tmux-helpers";
 
 const HAS_TMUX = tmuxAvailable();
@@ -141,7 +143,7 @@ async function startFx(
   }
 
   session = await TmuxSession.create({
-    cmd: FX_BIN,
+    cmd: shellQuote(FX_BIN),
     cwd: workspace,
     env: {
       HOME: home,
@@ -211,7 +213,7 @@ async function waitForCompletedTurn(active: TmuxSession, count: number): Promise
       pane.includes(`edit contract complete ${count}`) &&
       hasEmptyComposer(pane) &&
       !pane.includes("esc interrupt") &&
-      !pane.includes("Thinking"),
+      turnSettled(pane),
     TIMEOUT,
   );
 }
@@ -879,7 +881,7 @@ tmuxTest(
     pasteLines.push("", "- PENDING_PROBE_LAST_LINE");
 
     session = await TmuxSession.create({
-      cmd: FX_BIN,
+      cmd: shellQuote(FX_BIN),
       cwd: workspace,
       width: 168,
       height: 75,
@@ -1135,7 +1137,7 @@ tmuxTest(
       (pane) =>
         pane.includes("edit contract complete") &&
         pane.includes("┃") &&
-        !pane.includes("Thinking"),
+        turnSettled(pane),
       TIMEOUT,
     );
 
@@ -1166,7 +1168,7 @@ tmuxTest(
       (pane) =>
         pane.includes("edit contract complete") &&
         pane.includes("┃") &&
-        !pane.includes("Thinking"),
+        turnSettled(pane),
       TIMEOUT,
     );
 
@@ -1231,7 +1233,7 @@ for (
         (pane) =>
           pane.includes("edit contract complete") &&
           pane.includes("┃") &&
-          !pane.includes("Thinking"),
+          turnSettled(pane),
         TIMEOUT,
       );
 
@@ -1271,7 +1273,7 @@ tmuxTest(
       (pane) =>
         pane.includes("edit contract complete") &&
         pane.includes("┃") &&
-        !pane.includes("Thinking"),
+        turnSettled(pane),
       TIMEOUT,
     );
 
