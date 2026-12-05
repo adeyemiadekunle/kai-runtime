@@ -28,6 +28,7 @@ jobs:
   metadata:
     if: github.repository == 'adeyemiadekunle/kai-runtime'
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
     outputs:
       sha: ${{ steps.metadata.outputs.sha }}
       version: ${{ steps.metadata.outputs.version }}
@@ -53,6 +54,7 @@ jobs:
     needs: metadata
     name: Native (${{ matrix.package_platform }})
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
     strategy:
       fail-fast: true
       matrix:
@@ -98,6 +100,7 @@ jobs:
     needs: metadata
     name: fx command (Linux)
     runs-on: ubuntu-24.04
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -124,6 +127,7 @@ jobs:
     needs: metadata
     name: fx command (${{ matrix.package_platform }})
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
     strategy:
       fail-fast: true
       matrix:
@@ -172,6 +176,7 @@ jobs:
   publish:
     needs: [metadata, native, cli, cli-macos]
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
     permissions:
       contents: read
     steps:

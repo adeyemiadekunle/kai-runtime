@@ -6,12 +6,15 @@ const session = @import("session.zig");
 const session_permission_state = @import("../permissions/session_permission_state.zig");
 const mem_utils = @import("../shared/mem_utils.zig");
 const types = @import("../shared/types.zig");
+const durable_model = @import("../shared/durable_model.zig");
 const captured_command = @import("../tooling/captured_command.zig");
 const model_provider = @import("../config/model_provider.zig");
 const context_limits = @import("../config/context_limits.zig");
 const credential_authority = @import("../auth/credential_authority.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const json_decode = @import("../shared/json_decode.zig");
+const continuation = @import("../continuation/continuation.zig");
+const debug_trace = @import("../shared/debug_trace.zig");
 
 const Allocator = std.mem.Allocator;
 const Sha256 = std.crypto.hash.sha2.Sha256;
@@ -201,6 +204,265 @@ pub const RecoveryCheckpoint = struct {
     }
 };
 
+/// An owned copy of `pending`, a turn a stop left, ready to go on. An
+/// interrupted turn that does not hold fx's resume notice yet gets it after
+/// its finished steps, then each text of `inputs` follows as steering the
+/// model reads for the first time. The attempt budget starts over and no
+/// reservation is outstanding. The CLI and libfx both go on through it, so the
+/// same stop gives the model the same turn. A turn reads the notice once
+/// (`tests/tla/durable/Resumption.tla` AtMostOneNotice). Owned by `alloc`; the
+/// caller calls `deinit`.
+pub fn resumedCheckpoint(
+    alloc: Allocator,
+    pending: RecoveryCheckpoint,
+    stop: continuation.Stop,
+    inputs: []const []const u8,
+) !RecoveryCheckpoint {
+    var scratch = std.heap.ArenaAllocator.init(alloc);
+    defer scratch.deinit();
+    var view = pending;
+    const old = view.execution.steering;
+    const after = view.execution.tool_steps.len;
+    const notice = continuation.notice(stop, if (holdsResumeNotice(old)) .told else .untold);
+    if (stop == .interrupted and notice == .none) {
+        debug_trace.logf("session", "event=resume_notice_kept steering={d}", .{old.len});
+    }
+    const notice_count: usize = if (notice == .resumed) 1 else 0;
+    const steering = try scratch.allocator().alloc(types.PersistedSteering, old.len + notice_count + inputs.len);
+    @memcpy(steering[0..old.len], old);
+    if (notice == .resumed) {
+        steering[old.len] = .{ .text = @constCast(continuation.resume_notice), .after_tool_step_count = after };
+    }
+    for (inputs, steering[old.len + notice_count ..]) |input, *entry| {
+        entry.* = .{ .text = @constCast(input), .after_tool_step_count = after };
+    }
+    view.execution.steering = steering;
+    view.consumed_provider_attempts = 0;
+    view.outstanding_reservation = false;
+    // A stop between steps has no call to answer. A confirmed result is already a
+    // finished step in the history. A call that never ran is not in it, so its
+    // response's partial text goes too, as the CLI's resume does, and the model
+    // cannot read a claim that the call ran.
+    if (view.tool_state == .proven_unexecuted) view.assistant_source = @constCast("");
+    view.tool_state = .none;
+    return view.dupe(alloc);
+}
+
+fn holdsResumeNotice(steering: []const types.PersistedSteering) bool {
+    for (steering) |entry| {
+        if (std.mem.eql(u8, entry.text, continuation.resume_notice)) return true;
+    }
+    return false;
+}
+
+/// A result that a turn saved as its call finished. Borrows its strings and images.
+pub const RecordedResult = struct {
+    failed: bool,
+    output: []const u8,
+    images: []types.ToolImage = &.{},
+};
+
+/// The result that answers a call a stop left running (`continuation.answer`):
+/// its recorded result, or a failed result saying it may have partly run. Borrows
+/// `call_id`, `call_name` and `recorded`; a caller that keeps the result copies it.
+pub fn answeredResult(call_id: []const u8, call_name: []const u8, recorded: ?RecordedResult) types.PersistedToolResult {
+    const value: RecordedResult = switch (continuation.answer(if (recorded == null) .unrecorded else .recorded)) {
+        .recorded => recorded.?,
+        .may_have_partly_run => .{ .failed = true, .output = continuation.unfinished_call_output },
+    };
+    return .{
+        .tool_images = value.images,
+        .tool_call_id = @constCast(call_id),
+        .tool_name = @constCast(call_name),
+        .status = if (value.failed) .failure else .success,
+        .output = @constCast(value.output),
+        .output_bytes = value.output.len,
+        .stored_output_bytes = value.output.len,
+    };
+}
+
+/// The checkpoint that goes on from an interrupted history turn: its user
+/// turn and finished steps, with no partial reply and nothing sent yet.
+/// Owned by `alloc`; the caller calls `deinit`.
+pub fn stoppedTurnCheckpoint(
+    alloc: Allocator,
+    entry: types.InterruptedHistoryTurn,
+    provider: model_provider.ProviderId,
+    model: []const u8,
+    stop: continuation.Stop,
+) !RecoveryCheckpoint {
+    const pending = unsentTurnCheckpoint(entry.user, entry.execution, provider, model);
+    return resumedCheckpoint(alloc, pending, stop, &.{});
+}
+
+/// The checkpoint of an unsent turn, as the agent loop saves it. It borrows
+/// `user`, `execution`, and `model`; a caller that keeps it copies it.
+pub fn unsentTurnCheckpoint(
+    user: types.UserTurn,
+    execution: types.ExecutionMemory,
+    provider: model_provider.ProviderId,
+    model: []const u8,
+) RecoveryCheckpoint {
+    return .{
+        .turn_id = debug_trace.nextTurnId(),
+        .user = user,
+        .assistant_source = @constCast(""),
+        .execution = execution,
+        .cause = .network_interrupted,
+        .action = .retrying_request,
+        .tool_state = .none,
+        .authority = .{ .provider = provider, .model = @constCast(model) },
+        .requested_fast_mode = false,
+        .fast_mode = false,
+        // As the agent loop saves it: no cap of its own.
+        .max_provider_attempts = std.math.maxInt(u16) + 1,
+        .consumed_provider_attempts = 0,
+        .outstanding_reservation = false,
+    };
+}
+
+test "a stopped turn's checkpoint adds the resume notice only after an interruption" {
+    const alloc = std.testing.allocator;
+    var steps = [_]types.ToolExecutionStep{ .{}, .{} };
+    const entry: types.InterruptedHistoryTurn = .{
+        .user = .{ .text = @constCast("work") },
+        .execution = .{ .tool_steps = &steps },
+    };
+
+    var yielded = try stoppedTurnCheckpoint(alloc, entry, .gateway, "test/model", .yielded);
+    defer yielded.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 0), yielded.execution.steering.len);
+    try std.testing.expect(!yielded.outstanding_reservation);
+
+    var interrupted = try stoppedTurnCheckpoint(alloc, entry, .gateway, "test/model", .interrupted);
+    defer interrupted.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 1), interrupted.execution.steering.len);
+    try std.testing.expectEqualStrings(continuation.resume_notice, interrupted.execution.steering[0].text);
+    try std.testing.expectEqual(@as(usize, 2), interrupted.execution.steering[0].after_tool_step_count);
+}
+
+test "a resumed checkpoint keeps its steering, then the notice and the inputs after the finished steps" {
+    const alloc = std.testing.allocator;
+    var steps = [_]types.ToolExecutionStep{ .{}, .{} };
+    var old = [_]types.PersistedSteering{.{ .text = @constCast("old note"), .after_tool_step_count = 1 }};
+    const pending: RecoveryCheckpoint = .{
+        .turn_id = 1,
+        .user = .{ .text = @constCast("work") },
+        .assistant_source = @constCast(""),
+        .execution = .{ .tool_steps = &steps, .steering = &old },
+        .cause = .network_interrupted,
+        .action = .retrying_request,
+        .authority = .{ .provider = .gateway, .model = @constCast("test/model") },
+        .requested_fast_mode = false,
+        .fast_mode = false,
+        .max_provider_attempts = 3,
+        .consumed_provider_attempts = 2,
+        .outstanding_reservation = true,
+    };
+
+    var resumed = try resumedCheckpoint(alloc, pending, .interrupted, &.{"first input"});
+    defer resumed.deinit(alloc);
+    const steering = resumed.execution.steering;
+    try std.testing.expectEqual(@as(usize, 3), steering.len);
+    try std.testing.expectEqualStrings("old note", steering[0].text);
+    try std.testing.expectEqualStrings(continuation.resume_notice, steering[1].text);
+    try std.testing.expectEqual(@as(usize, 2), steering[1].after_tool_step_count);
+    try std.testing.expectEqualStrings("first input", steering[2].text);
+    try std.testing.expectEqual(@as(usize, 2), steering[2].after_tool_step_count);
+    try std.testing.expectEqual(@as(usize, 0), resumed.consumed_provider_attempts);
+    try std.testing.expect(!resumed.outstanding_reservation);
+
+    var quiet = try resumedCheckpoint(alloc, pending, .yielded, &.{});
+    defer quiet.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 1), quiet.execution.steering.len);
+    try std.testing.expectEqualStrings("old note", quiet.execution.steering[0].text);
+}
+
+test "a turn resumed again keeps its one resume notice where the model first saw it" {
+    const alloc = std.testing.allocator;
+    var steps = [_]types.ToolExecutionStep{.{}};
+    const pending: RecoveryCheckpoint = .{
+        .turn_id = 1,
+        .user = .{ .text = @constCast("work") },
+        .assistant_source = @constCast(""),
+        .execution = .{ .tool_steps = &steps },
+        .cause = .network_interrupted,
+        .action = .retrying_request,
+        .authority = .{ .provider = .gateway, .model = @constCast("test/model") },
+        .requested_fast_mode = false,
+        .fast_mode = false,
+        .max_provider_attempts = 3,
+        .consumed_provider_attempts = 0,
+    };
+
+    var first = try resumedCheckpoint(alloc, pending, .interrupted, &.{});
+    defer first.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 1), first.execution.steering.len);
+    try std.testing.expectEqual(@as(usize, 1), first.execution.steering[0].after_tool_step_count);
+
+    // The turn finishes another step, then is interrupted again.
+    var more_steps = [_]types.ToolExecutionStep{ .{}, .{} };
+    var later = first;
+    later.execution.tool_steps = &more_steps;
+    var third = try resumedCheckpoint(alloc, later, .interrupted, &.{"steer"});
+    defer third.deinit(alloc);
+    const steering = third.execution.steering;
+    try std.testing.expectEqual(@as(usize, 2), steering.len);
+    try std.testing.expectEqualStrings(continuation.resume_notice, steering[0].text);
+    try std.testing.expectEqual(@as(usize, 1), steering[0].after_tool_step_count);
+    try std.testing.expectEqualStrings("steer", steering[1].text);
+    try std.testing.expectEqual(@as(usize, 2), steering[1].after_tool_step_count);
+
+    var yielded = try resumedCheckpoint(alloc, third, .yielded, &.{});
+    defer yielded.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 2), yielded.execution.steering.len);
+    try std.testing.expectEqualStrings(continuation.resume_notice, yielded.execution.steering[0].text);
+    try std.testing.expectEqualStrings("steer", yielded.execution.steering[1].text);
+}
+
+test "an answered call keeps its recorded result, or says it may have partly run" {
+    var images = [_]types.ToolImage{.{ .data = @constCast("png-bytes"), .mime_type = @constCast("image/png") }};
+    const recorded = answeredResult("call-1", "read", .{ .failed = false, .output = "done", .images = &images });
+    try std.testing.expectEqualStrings("call-1", recorded.tool_call_id);
+    try std.testing.expectEqualStrings("read", recorded.tool_name);
+    try std.testing.expectEqual(types.PersistedToolStatus.success, recorded.status);
+    try std.testing.expectEqualStrings("done", recorded.output);
+    try std.testing.expectEqual(@as(usize, 4), recorded.stored_output_bytes);
+    try std.testing.expectEqual(@as(usize, 1), recorded.tool_images.len);
+
+    const partly_run = answeredResult("call-2", "bash", null);
+    try std.testing.expectEqualStrings("call-2", partly_run.tool_call_id);
+    try std.testing.expectEqualStrings("bash", partly_run.tool_name);
+    try std.testing.expectEqual(types.PersistedToolStatus.failure, partly_run.status);
+    try std.testing.expectEqualStrings(continuation.unfinished_call_output, partly_run.output);
+    try std.testing.expectEqual(continuation.unfinished_call_output.len, partly_run.output_bytes);
+    try std.testing.expectEqual(@as(usize, 0), partly_run.tool_images.len);
+}
+
+test "a resumed turn that stopped between steps carries no tool-state prompt" {
+    const alloc = std.testing.allocator;
+    var steps = [_]types.ToolExecutionStep{.{}};
+    for ([_]RecoveryToolState{ .confirmed, .proven_unexecuted }) |state| {
+        const pending: RecoveryCheckpoint = .{
+            .turn_id = 1,
+            .user = .{ .text = @constCast("work") },
+            .assistant_source = @constCast("Let me check."),
+            .execution = .{ .tool_steps = &steps },
+            .cause = .network_interrupted,
+            .action = .retrying_request,
+            .tool_state = state,
+            .authority = .{ .provider = .gateway, .model = @constCast("test/model") },
+            .requested_fast_mode = false,
+            .fast_mode = false,
+            .max_provider_attempts = 3,
+            .consumed_provider_attempts = 0,
+        };
+        var resumed = try resumedCheckpoint(alloc, pending, .interrupted, &.{});
+        defer resumed.deinit(alloc);
+        try std.testing.expectEqual(RecoveryToolState.none, resumed.tool_state);
+    }
+}
+
 pub const DurableSessionState = struct {
     id: []u8,
     origin_workspace_root: []u8,
@@ -332,7 +594,10 @@ pub fn decodeSessionMetadata(
     if (bytes.len == 0 or bytes.len > max_session_metadata_bytes) {
         return error.SessionMetadataTooLarge;
     }
-    var parsed = json_decode.parseFromSlice(SessionMetadata, alloc, bytes, .{
+    // Every text field must be UTF-8 (`validateSessionMetadata`), which a
+    // JSON writer saves as a string, so one saved as an array of numbers is
+    // not fx's.
+    var parsed = json_decode.text_only.parseFromSlice(SessionMetadata, alloc, bytes, .{
         .allocate = .alloc_always,
         .ignore_unknown_fields = false,
         .max_value_len = max_session_metadata_bytes,
@@ -444,7 +709,7 @@ pub fn writeDurableBytes(writer: *std.Io.Writer, bytes: []const u8) !void {
     }
 
     try writer.writeAll("{\"encoding\":\"base64\",\"data\":\"");
-    try std.base64.standard.Encoder.encodeWriter(writer, bytes);
+    try std.base64.Base64Encoder.init(std.base64.standard_alphabet_chars, '=').encodeWriter(writer, bytes);
     try writer.writeAll("\"}");
 }
 
@@ -469,11 +734,12 @@ pub fn parseDurableBytes(alloc: Allocator, value: std.json.Value) ![]u8 {
             }
 
             const encoded = data_entry.value_ptr.string;
-            const decoded_len = std.base64.standard.Decoder.calcSizeForSlice(encoded) catch
+            const decoder = @import("../shared/base64_decode.zig").standard;
+            const decoded_len = decoder.calcSizeForSlice(encoded) catch
                 return error.InvalidDurableBytes;
             const decoded = try alloc.alloc(u8, decoded_len);
             errdefer alloc.free(decoded);
-            std.base64.standard.Decoder.decode(decoded, encoded) catch
+            decoder.decode(decoded, encoded) catch
                 return error.InvalidDurableBytes;
             if (std.unicode.utf8ValidateSlice(decoded)) return error.InvalidDurableBytes;
 
@@ -597,13 +863,14 @@ pub fn namesImages(user: session.UserTurn, stored: ?*const StoredImages) bool {
     return false;
 }
 
-/// Whether `execution` is written as schema 11 or 12, with context notes
-/// (D93) or a saved runtime context (D94), which an fx from before them
-/// rejects. A journal event, checkpoint, or snapshot that holds one says so
+/// Whether `execution` is written as schema 11, 12, 13 or 14, with context
+/// notes (D93), a saved runtime context (D94), a toolbox record (D103) or a
+/// saved turn effort (D106), which an fx from before them rejects. A journal
+/// event, checkpoint, or snapshot that holds one says so
 /// in its own version, so an older reader reports a newer format instead of
 /// a corrupt one. Matches the choice in `writeExecutionMemoryJsonFrom`.
 pub fn executionUsesNotesSchema(execution: session.ExecutionMemory) bool {
-    return execution.runtime_context != null or execution.context_notes.len > 0;
+    return execution.runtime_context != null or execution.context_notes.len > 0 or executionHasToolbox(execution) or executionHasEffort(execution);
 }
 
 pub fn turnUsesNotesSchema(turn: session.HistoryTurn) bool {
@@ -760,8 +1027,17 @@ pub const ImageSources = struct {
     names: ?*ImageResolver = null,
 };
 
+const ImageWriteMode = union(enum) {
+    embed,
+    blobs: ImageBlobs,
+    names: ImageNames,
+};
+
 pub fn writeHistoryTurn(writer: *std.Io.Writer, turn: session.HistoryTurn) !void {
-    return writeHistoryTurnTo(writer, turn, {});
+    return writeHistoryTurnTo(writer, turn, .embed) catch |err| switch (err) {
+        error.OutOfMemory => unreachable,
+        else => |e| return e,
+    };
 }
 
 /// Like `writeHistoryTurn`, but appends inline image bytes to `image_blobs`
@@ -771,19 +1047,16 @@ pub fn writeHistoryTurnWithImageBlobs(
     turn: session.HistoryTurn,
     image_blobs: ImageBlobs,
 ) !void {
-    return writeHistoryTurnTo(writer, turn, image_blobs);
+    return writeHistoryTurnTo(writer, turn, .{ .blobs = image_blobs });
 }
 
 /// Like `writeHistoryTurn`, but names the images `names.stored` holds
 /// instead of writing their bytes.
 pub fn writeHistoryTurnNamingImages(writer: *std.Io.Writer, turn: session.HistoryTurn, names: ImageNames) !void {
-    return writeHistoryTurnTo(writer, turn, names);
+    return writeHistoryTurnTo(writer, turn, .{ .names = names });
 }
 
-/// `image_blobs` is `void` to embed inline image bytes, `ImageBlobs` to
-/// collect them, or `ImageNames` to name stored ones. The choice is comptime
-/// so durable writers keep their error set.
-fn writeHistoryTurnTo(writer: *std.Io.Writer, turn: session.HistoryTurn, image_blobs: anytype) !void {
+noinline fn writeHistoryTurnTo(writer: *std.Io.Writer, turn: session.HistoryTurn, image_mode: ImageWriteMode) !void {
     switch (turn) {
         .compacted_summary => |entry| {
             try writer.writeAll("{\"kind\":\"compacted_summary\",\"summary\":");
@@ -796,20 +1069,20 @@ fn writeHistoryTurnTo(writer: *std.Io.Writer, turn: session.HistoryTurn, image_b
         },
         .assistant => |entry| {
             try writer.writeAll("{\"kind\":\"assistant\",\"user\":");
-            try writeUserTurn(writer, entry.user, image_blobs);
+            try writeUserTurn(writer, entry.user, image_mode);
             try writer.writeAll(",\"assistant\":");
             try writeDurableBytes(writer, entry.assistant);
             try writer.writeAll(",\"provider_replay\":");
-            try std.json.Stringify.value(entry.provider_replay, .{}, writer);
+            try text_utils.writeJsonCompact(entry.provider_replay, writer);
             // Written only when set, so every other turn keeps its bytes.
             if (entry.output_limited) try writer.writeAll(",\"output_limited\":true");
             try writer.writeAll(",\"execution\":");
-            try writeExecutionMemoryJsonFrom(writer, entry.execution, .durable, .{}, image_blobs);
+            try writeExecutionMemoryJsonFrom(writer, entry.execution, .durable, .{}, image_mode == .names);
             try writer.writeByte('}');
         },
         .interrupted => |entry| {
             try writer.writeAll("{\"kind\":\"interrupted\",\"user\":");
-            try writeUserTurn(writer, entry.user, image_blobs);
+            try writeUserTurn(writer, entry.user, image_mode);
             try writer.writeAll(",\"assistant\":");
             try writeOptionalDurableBytes(writer, entry.assistant);
             try writer.writeAll(",\"tool_call\":");
@@ -831,7 +1104,7 @@ fn writeHistoryTurnTo(writer: *std.Io.Writer, turn: session.HistoryTurn, image_b
             }
             if (hasDurableExecutionMemory(entry.execution)) {
                 try writer.writeAll(",\"execution\":");
-                try writeExecutionMemoryJsonFrom(writer, entry.execution, .durable, .{}, image_blobs);
+                try writeExecutionMemoryJsonFrom(writer, entry.execution, .durable, .{}, image_mode == .names);
             }
             if (entry.cancelled_command) |presentation| {
                 try writer.writeAll(",\"cancelled_command\":");
@@ -1171,7 +1444,7 @@ fn writeState(writer: *std.Io.Writer, state: DurableSessionState) !void {
         try writer.writeAll(",\"ultrafast_mode\":true");
     }
     try writer.writeAll(",\"provider\":");
-    try std.json.Stringify.value(state.preferences.provider, .{}, writer);
+    try text_utils.writeJsonCompact(state.preferences.provider, writer);
     try writer.writeAll("},\"history\":[");
     for (state.history, 0..) |turn, i| {
         if (i > 0) try writer.writeByte(',');
@@ -1297,13 +1570,16 @@ fn parsePermissionState(
 }
 
 pub fn writeRecoveryCheckpoint(writer: *std.Io.Writer, checkpoint: RecoveryCheckpoint) !void {
-    return writeRecoveryCheckpointFrom(writer, checkpoint, null, {});
+    return writeRecoveryCheckpointFrom(writer, checkpoint, null, .embed) catch |err| switch (err) {
+        error.OutOfMemory => unreachable,
+        else => |e| return e,
+    };
 }
 
 /// Like `writeRecoveryCheckpoint`, but names the images `names.stored` holds
 /// instead of writing their bytes.
 pub fn writeRecoveryCheckpointNamingImages(writer: *std.Io.Writer, checkpoint: RecoveryCheckpoint, names: ImageNames) !void {
-    return writeRecoveryCheckpointFrom(writer, checkpoint, null, names);
+    return writeRecoveryCheckpointFrom(writer, checkpoint, null, .{ .names = names });
 }
 
 /// How many items of each list in an open turn's execution an earlier
@@ -1318,16 +1594,19 @@ pub const ExecutionCounts = struct {
 /// execution items after `from`: what a progress adds to the one before it,
 /// which holds the rest.
 pub fn writeRecoveryCheckpointDelta(writer: *std.Io.Writer, checkpoint: RecoveryCheckpoint, from: ExecutionCounts) !void {
-    return writeRecoveryCheckpointFrom(writer, checkpoint, from, {});
+    return writeRecoveryCheckpointFrom(writer, checkpoint, from, .embed) catch |err| switch (err) {
+        error.OutOfMemory => unreachable,
+        else => |e| return e,
+    };
 }
 
 /// Like `writeRecoveryCheckpointDelta`, but names the tool images the host
 /// stored instead of writing their bytes.
 pub fn writeRecoveryCheckpointDeltaNamingImages(writer: *std.Io.Writer, checkpoint: RecoveryCheckpoint, from: ExecutionCounts, names: ImageNames) !void {
-    return writeRecoveryCheckpointFrom(writer, checkpoint, from, names);
+    return writeRecoveryCheckpointFrom(writer, checkpoint, from, .{ .names = names });
 }
 
-fn writeRecoveryCheckpointFrom(writer: *std.Io.Writer, checkpoint: RecoveryCheckpoint, delta: ?ExecutionCounts, image_mode: anytype) !void {
+noinline fn writeRecoveryCheckpointFrom(writer: *std.Io.Writer, checkpoint: RecoveryCheckpoint, delta: ?ExecutionCounts, image_mode: ImageWriteMode) !void {
     if (checkpoint.disposition == .history_only) return error.InvalidDurableField;
     if (delta) |from| {
         const execution = checkpoint.execution;
@@ -1346,7 +1625,7 @@ fn writeRecoveryCheckpointFrom(writer: *std.Io.Writer, checkpoint: RecoveryCheck
     try writer.writeAll(",\"assistant_source\":");
     try writeDurableBytes(writer, checkpoint.assistant_source);
     try writer.writeAll(",\"execution\":");
-    try writeExecutionMemoryJsonFrom(writer, checkpoint.execution, .durable, delta orelse .{}, image_mode);
+    try writeExecutionMemoryJsonFrom(writer, checkpoint.execution, .durable, delta orelse .{}, image_mode == .names);
     try writer.writeAll(",\"cause\":");
     try writeJsonString(writer, @tagName(checkpoint.cause));
     try writer.writeAll(",\"action\":");
@@ -1354,7 +1633,7 @@ fn writeRecoveryCheckpointFrom(writer: *std.Io.Writer, checkpoint: RecoveryCheck
     try writer.writeAll(",\"tool_state\":");
     try writeJsonString(writer, @tagName(checkpoint.tool_state));
     try writer.writeAll(",\"authority\":{\"provider\":");
-    try std.json.Stringify.value(checkpoint.authority.provider, .{}, writer);
+    try text_utils.writeJsonCompact(checkpoint.authority.provider, writer);
     try writer.writeAll(",\"model\":");
     try writeDurableBytes(writer, checkpoint.authority.model);
     try writer.writeAll(",\"credential_source\":");
@@ -1798,16 +2077,11 @@ fn parseTurnAuthority(alloc: Allocator, value: std.json.Value) !TurnAuthority {
     };
 }
 
-fn writeUserTurn(writer: *std.Io.Writer, user: session.UserTurn, image_blobs: anytype) !void {
-    const Mode = @TypeOf(image_blobs);
-    comptime switch (Mode) {
-        void, ImageBlobs, ImageNames => {},
-        else => @compileError("image_blobs must be void, ImageBlobs or ImageNames"),
-    };
-    const blobs: ?ImageBlobs = switch (Mode) {
-        ImageBlobs => image_blobs,
-        ImageNames => image_blobs.blobs,
-        else => null,
+noinline fn writeUserTurn(writer: *std.Io.Writer, user: session.UserTurn, image_mode: ImageWriteMode) !void {
+    const blobs: ?ImageBlobs = switch (image_mode) {
+        .blobs => |b| b,
+        .names => |n| n.blobs,
+        .embed => null,
     };
     try writer.writeAll("{\"text\":");
     try writeDurableBytes(writer, user.text);
@@ -1827,7 +2101,11 @@ fn writeUserTurn(writer: *std.Io.Writer, user: session.UserTurn, image_blobs: an
         // image the host stored is named instead; its name is the digest,
         // and its size lets an open choose the images it keeps unread.
         if (image.inline_data) |inline_data| {
-            if (Mode == ImageNames and image_blobs.stored.holds(image)) {
+            const is_named = switch (image_mode) {
+                .names => |n| n.stored.holds(image),
+                else => false,
+            };
+            if (is_named) {
                 try writer.writeAll(",\"inline_ref\":");
                 try writeJsonString(writer, image.snapshot_sha256.?);
                 try writer.print(",\"inline_size\":{d}", .{inline_data.len});
@@ -1877,27 +2155,36 @@ pub noinline fn writeExecutionMemoryJson(
     execution: session.ExecutionMemory,
     format: ExecutionMemoryJsonFormat,
 ) !void {
-    return writeExecutionMemoryJsonFrom(writer, execution, format, .{}, {});
+    return writeExecutionMemoryJsonFrom(writer, execution, format, .{}, false);
 }
 
 /// `writeExecutionMemoryJson` with each list starting after `from` items.
-/// The caller checks that every list holds at least that many. `image_mode`
-/// is as for `writeHistoryTurnTo`; only `ImageNames` changes how tool images
-/// are written.
-fn writeExecutionMemoryJsonFrom(
+/// The caller checks that every list holds at least that many.
+noinline fn writeExecutionMemoryJsonFrom(
     writer: *std.Io.Writer,
     execution: session.ExecutionMemory,
     format: ExecutionMemoryJsonFormat,
     from: ExecutionCounts,
-    image_mode: anytype,
+    name_tool_images: bool,
 ) !void {
     std.debug.assert(from.tool_steps <= execution.tool_steps.len and from.files <= execution.files.len and from.steering <= execution.steering.len);
-    // Version 11 adds `context_notes` (D93) and version 12 `runtime_context`
-    // (D94). Only an execution that has them uses them, so one without keeps
-    // version 10 and its exact bytes; an older fx rejects either version as it
-    // rejects every newer version.
-    const with_runtime_context = format == .durable and execution.runtime_context != null;
-    try writer.writeAll(if (with_runtime_context)
+    // Version 11 adds `context_notes` (D93), version 12 `runtime_context`
+    // (D94), version 13 `toolbox_menu` and `toolbox_noted` (D103) and
+    // version 14 `turn_effort` and `effort_update` (D106). Only an execution
+    // that has them uses them, so one without keeps version 10 and its exact
+    // bytes; an older fx rejects each version as it rejects every newer
+    // version.
+    const with_effort = format == .durable and executionHasEffort(execution);
+    // Whether the toolbox keys are written: version 14 names them too.
+    const with_toolbox = format == .durable and (executionHasToolbox(execution) or with_effort);
+    // Whether the `runtime_context` key is written: versions 13 and 14 name
+    // it too.
+    const with_runtime_context = format == .durable and (execution.runtime_context != null or with_toolbox);
+    try writer.writeAll(if (with_effort)
+        "{\"schema_version\":14,\"tool_steps\":["
+    else if (with_toolbox)
+        "{\"schema_version\":13,\"tool_steps\":["
+    else if (with_runtime_context)
         "{\"schema_version\":12,\"tool_steps\":["
     else if (format == .durable and execution.context_notes.len > 0)
         "{\"schema_version\":11,\"tool_steps\":["
@@ -1907,7 +2194,7 @@ fn writeExecutionMemoryJsonFrom(
         "{\"schema_version\":3,\"tool_steps\":[");
     for (execution.tool_steps[from.tool_steps..], 0..) |step, i| {
         if (i > 0) try writer.writeByte(',');
-        try writeExecutionToolStep(writer, step, format, image_mode);
+        try writeExecutionToolStep(writer, step, format, name_tool_images);
     }
     try writer.writeAll("],\"files\":[");
     for (execution.files[from.files..], 0..) |file, i| {
@@ -1930,20 +2217,23 @@ fn writeExecutionMemoryJsonFrom(
             try writer.writeAll("{\"text\":");
             try writeExecutionBytes(writer, note.text, format);
             try writer.print(",\"after_tool_step_count\":{d},\"sources\":", .{note.after_tool_step_count});
-            try std.json.Stringify.value(note.sources, .{}, writer);
+            try text_utils.writeJsonCompact(note.sources, writer);
             try writer.writeByte('}');
         }
     }
     if (with_runtime_context) {
-        // Whole in every delta too, like the notes above.
-        try writer.writeAll("],\"runtime_context\":[");
-        for (execution.runtime_context.?, 0..) |text, i| {
-            if (i > 0) try writer.writeByte(',');
-            try writeExecutionBytes(writer, text, format);
-        }
+        // Whole in every delta too, like the notes above. Version 13 always
+        // names it, null when the turn captured none.
+        try writer.writeByte(']');
+        try writeOptionalRuntimeContext(writer, execution.runtime_context, format);
     }
+    if (with_toolbox) {
+        // Whole in every delta too, like the notes above.
+        try writeToolboxRecords(writer, execution, format);
+    }
+    if (with_effort) try writeTurnEffort(writer, execution);
     if (format == .durable) {
-        try writer.writeAll("],\"turn_summary\":");
+        try writer.writeAll(if (with_runtime_context) ",\"turn_summary\":" else "],\"turn_summary\":");
         if (execution.turn_summary) |summary| {
             try writeTurnSummary(writer, summary);
         } else {
@@ -1955,12 +2245,59 @@ fn writeExecutionMemoryJsonFrom(
     try writer.writeByte('}');
 }
 
-fn writeExecutionToolStep(writer: *std.Io.Writer, step: session.ToolExecutionStep, format: ExecutionMemoryJsonFormat, image_mode: anytype) !void {
+/// Whether `execution` holds a toolbox record, which needs schema version 13
+/// (D103).
+fn executionHasToolbox(execution: session.ExecutionMemory) bool {
+    return execution.toolbox_menu != null or execution.toolbox_noted != null;
+}
+
+/// Whether `execution` holds a saved turn effort, which needs schema version
+/// 14 (D106).
+fn executionHasEffort(execution: session.ExecutionMemory) bool {
+    return execution.turn_effort != null or execution.effort_update != null;
+}
+
+fn writeTurnEffort(writer: *std.Io.Writer, execution: session.ExecutionMemory) !void {
+    try writer.writeAll(",\"turn_effort\":");
+    if (execution.turn_effort) |*effort| try text_utils.writeJsonCompact(effort.label(), writer) else try writer.writeAll("null");
+    try writer.writeAll(",\"effort_update\":");
+    if (execution.effort_update) |*update| try text_utils.writeJsonCompact(update.label(), writer) else try writer.writeAll("null");
+}
+
+fn writeOptionalRuntimeContext(writer: *std.Io.Writer, texts: ?[]const []u8, format: ExecutionMemoryJsonFormat) !void {
+    try writer.writeAll(",\"runtime_context\":");
+    const captured = texts orelse return writer.writeAll("null");
+    try writer.writeByte('[');
+    for (captured, 0..) |text, i| {
+        if (i > 0) try writer.writeByte(',');
+        try writeExecutionBytes(writer, text, format);
+    }
+    try writer.writeByte(']');
+}
+
+fn writeToolboxRecords(writer: *std.Io.Writer, execution: session.ExecutionMemory, format: ExecutionMemoryJsonFormat) !void {
+    try writer.writeAll(",\"toolbox_menu\":");
+    if (execution.toolbox_menu) |menu| {
+        try writer.writeAll("{\"text\":");
+        try writeExecutionBytes(writer, menu.text, format);
+        try writer.print(",\"entries_hash\":{d}}}", .{menu.entries_hash});
+    } else {
+        try writer.writeAll("null");
+    }
+    try writer.writeAll(",\"toolbox_noted\":");
+    if (execution.toolbox_noted) |noted| {
+        try writer.print("{{\"entries_hash\":{d},\"compaction_count\":{d}}}", .{ noted.entries_hash, noted.compaction_count });
+    } else {
+        try writer.writeAll("null");
+    }
+}
+
+noinline fn writeExecutionToolStep(writer: *std.Io.Writer, step: session.ToolExecutionStep, format: ExecutionMemoryJsonFormat, name_tool_images: bool) !void {
     try writer.writeAll("{\"assistant\":");
     try writeOptionalExecutionBytes(writer, step.assistant, format);
     if (format == .durable) {
         try writer.writeAll(",\"provider_replay\":");
-        try std.json.Stringify.value(step.provider_replay, .{}, writer);
+        try text_utils.writeJsonCompact(step.provider_replay, writer);
     }
     try writer.writeAll(",\"tool_calls\":[");
     for (step.tool_calls, 0..) |tool_call, call_index| {
@@ -1970,7 +2307,7 @@ fn writeExecutionToolStep(writer: *std.Io.Writer, step: session.ToolExecutionSte
     try writer.writeAll("],\"tool_results\":[");
     for (step.tool_results, 0..) |result, result_index| {
         if (result_index > 0) try writer.writeByte(',');
-        try writeExecutionToolResult(writer, result, format, image_mode);
+        try writeExecutionToolResult(writer, result, format, name_tool_images);
     }
     try writer.writeAll("]}");
 }
@@ -2029,7 +2366,7 @@ pub const ExecutionHashes = struct {
 pub fn executionHashes(alloc: Allocator, checkpoint: RecoveryCheckpoint) !ExecutionHashes {
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
-    try writeUserTurn(&out.writer, checkpoint.user, {});
+    try writeUserTurn(&out.writer, checkpoint.user, .embed);
     const user = std.hash.Wyhash.hash(0, out.written());
     const execution = checkpoint.execution;
     const tool_steps = try alloc.alloc(u64, execution.tool_steps.len);
@@ -2045,7 +2382,7 @@ pub fn executionHashes(alloc: Allocator, checkpoint: RecoveryCheckpoint) !Execut
         for (results) |*result| result.created_at_ms = 0;
         var stable = step;
         stable.tool_results = results;
-        try writeExecutionToolStep(&out.writer, stable, .durable, {});
+        try writeExecutionToolStep(&out.writer, stable, .durable, false);
         hash.* = std.hash.Wyhash.hash(0, out.written());
     }
     const files = try alloc.alloc(u64, execution.files.len);
@@ -2066,7 +2403,7 @@ pub fn executionHashes(alloc: Allocator, checkpoint: RecoveryCheckpoint) !Execut
 }
 
 fn hasDurableExecutionMemory(execution: session.ExecutionMemory) bool {
-    return !execution.isEmpty() or execution.turn_summary != null or execution.runtime_context != null;
+    return !execution.isEmpty() or execution.turn_summary != null or execution.runtime_context != null or executionHasToolbox(execution) or executionHasEffort(execution);
 }
 
 fn writeTurnSummary(writer: *std.Io.Writer, summary: types.TurnSummary) !void {
@@ -2125,11 +2462,11 @@ fn writeExecutionToolCall(
     try writer.writeByte('}');
 }
 
-fn writeExecutionToolResult(
+noinline fn writeExecutionToolResult(
     writer: *std.Io.Writer,
     result: session.PersistedToolResult,
     format: ExecutionMemoryJsonFormat,
-    image_mode: anytype,
+    name_tool_images: bool,
 ) !void {
     if (format == .durable and
         result.review_feedback and
@@ -2197,7 +2534,7 @@ fn writeExecutionToolResult(
             try writeDurableBytes(writer, handle);
         } else if (result.tool_images.len > 0) {
             try writer.writeAll(",\"tool_images\":");
-            writeToolImagesTo(writer, result.tool_images, @TypeOf(image_mode) == ImageNames) catch |err| switch (err) {
+            writeToolImagesTo(writer, result.tool_images, name_tool_images) catch |err| switch (err) {
                 error.InvalidSourceRef, error.InvalidImage => return error.InvalidSessionFormat,
                 else => |write_err| return write_err,
             };
@@ -2601,6 +2938,8 @@ fn parseExecutionMemoryWith(alloc: Allocator, value: std.json.Value, sources: Im
         7...10 => try exactObject(value, &.{ "schema_version", "tool_steps", "files", "steering", "turn_summary" }),
         11 => try exactObject(value, &.{ "schema_version", "tool_steps", "files", "steering", "context_notes", "turn_summary" }),
         12 => try exactObject(value, &.{ "schema_version", "tool_steps", "files", "steering", "context_notes", "runtime_context", "turn_summary" }),
+        13 => try exactObject(value, &.{ "schema_version", "tool_steps", "files", "steering", "context_notes", "runtime_context", "toolbox_menu", "toolbox_noted", "turn_summary" }),
+        14 => try exactObject(value, &.{ "schema_version", "tool_steps", "files", "steering", "context_notes", "runtime_context", "toolbox_menu", "toolbox_noted", "turn_effort", "effort_update", "turn_summary" }),
         else => return error.InvalidSessionFormat,
     };
     const tool_steps = try parseToolSteps(
@@ -2628,10 +2967,17 @@ fn parseExecutionMemoryWith(alloc: Allocator, value: std.json.Value, sources: Im
         &.{};
     errdefer types.freePersistedContextNotes(alloc, context_notes);
     const runtime_context: ?[][]u8 = if (object.get("runtime_context")) |texts|
-        try parseRuntimeContext(alloc, texts)
+        if (schema_version >= 13 and texts == .null) null else try parseRuntimeContext(alloc, texts)
     else
         null;
     errdefer if (runtime_context) |texts| types.freeRuntimeContext(alloc, texts);
+    const toolbox_menu = if (object.get("toolbox_menu")) |menu| try parseToolboxMenu(alloc, menu) else null;
+    errdefer if (toolbox_menu) |menu| alloc.free(menu.text);
+    const toolbox_noted = if (object.get("toolbox_noted")) |noted| try parseToolboxNoted(noted) else null;
+    const turn_effort: ?types.ReasoningEffort = if (object.get("turn_effort")) |label| try parseOptionalTurnEffort(label) else null;
+    const effort_update: ?types.ReasoningEffort = if (object.get("effort_update")) |label| try parseOptionalTurnEffort(label) else null;
+    // Version 14 is written only for a turn that saved an effort.
+    if (schema_version == 14 and turn_effort == null and effort_update == null) return error.InvalidSessionFormat;
     const turn_summary = if (schema_version >= 5)
         try parseOptionalTurnSummary(object.get("turn_summary").?)
     else
@@ -2642,8 +2988,35 @@ fn parseExecutionMemoryWith(alloc: Allocator, value: std.json.Value, sources: Im
         .steering = steering,
         .context_notes = context_notes,
         .runtime_context = runtime_context,
+        .toolbox_menu = toolbox_menu,
+        .toolbox_noted = toolbox_noted,
+        .turn_effort = turn_effort,
+        .effort_update = effort_update,
         .turn_summary = turn_summary,
     };
+}
+
+/// A saved turn effort or update is one effort label, `auto` included, or
+/// null for none (D106).
+fn parseOptionalTurnEffort(value: std.json.Value) !?types.ReasoningEffort {
+    if (value == .null) return null;
+    if (value != .string) return error.InvalidSessionFormat;
+    return types.ReasoningEffort.parse(value.string) orelse error.InvalidSessionFormat;
+}
+
+/// Caller owns the text. Null when the turn kept no menu (D103).
+fn parseToolboxMenu(alloc: Allocator, value: std.json.Value) !?types.SavedToolboxMenu {
+    if (value == .null) return null;
+    const object = try exactObject(value, &.{ "text", "entries_hash" });
+    const entries_hash = try requireU64(object, "entries_hash");
+    return .{ .text = try parseRequiredDurableBytes(alloc, object, "text"), .entries_hash = entries_hash };
+}
+
+/// Null when the turn added no toolbox change note (D103).
+fn parseToolboxNoted(value: std.json.Value) !?types.ToolboxNoted {
+    if (value == .null) return null;
+    const object = try exactObject(value, &.{ "entries_hash", "compaction_count" });
+    return .{ .entries_hash = try requireU64(object, "entries_hash"), .compaction_count = try requireUsize(object, "compaction_count") };
 }
 
 /// Caller owns the result. Boundaries never decrease and never pass the
@@ -2848,18 +3221,49 @@ fn parseToolSteps(
     return steps;
 }
 
+/// A saved step's provider replay, or null for none. fx writes its model
+/// and its parts as JSON strings, and a typed parse also takes an array of
+/// numbers as text's bytes, so each must be a JSON string.
 fn parseProviderReplay(alloc: Allocator, value: std.json.Value) !?types.ProviderReplay {
     if (value == .null) return null;
+    const object = try requireObject(value);
+    _ = try requireString(try requireObject(object.get("source") orelse return error.InvalidSessionFormat), "model");
+    _ = try requireString(object, "parts_json");
     const parsed = std.json.parseFromValue(types.ProviderReplay, alloc, value, .{}) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => return error.InvalidSessionFormat,
     };
     defer parsed.deinit();
     const replay = parsed.value;
-    if (types.ConversationIdentity.invalidReason(replay.source.model) != null or
+    if (types.ConversationIdentity.invalidReasonWithin(replay.source.model, types.ProviderReplay.max_source_model_bytes) != null or
         replay.parts_json.len == 0 or replay.parts_json.len > types.ProviderReplay.max_bytes or
         !std.unicode.utf8ValidateSlice(replay.parts_json)) return error.InvalidSessionFormat;
     return try types.dupeProviderReplay(alloc, replay);
+}
+
+test "a saved provider replay reads its model and parts only from JSON strings" {
+    const alloc = std.testing.allocator;
+    const saved = "{\"source\":{\"provider\":\"gateway\",\"model\":\"m\"},\"parts_json\":\"[]\"}";
+    {
+        var tree = try std.json.parseFromSlice(std.json.Value, alloc, saved, .{});
+        defer tree.deinit();
+        const replay = (try parseProviderReplay(alloc, tree.value)).?;
+        defer types.freeProviderReplay(alloc, replay);
+        try std.testing.expectEqualStrings("m", replay.source.model);
+        try std.testing.expectEqualStrings("[]", replay.parts_json);
+    }
+    // The model as the escape ESC [2J, and the parts as "[]", each as an
+    // array of its bytes, which fx never writes.
+    for ([_][2][]const u8{
+        .{ "\"model\":\"m\"", "\"model\":[27,91,50,74]" },
+        .{ "\"parts_json\":\"[]\"", "\"parts_json\":[91,93]" },
+    }) |swap| {
+        const bytes = try std.mem.replaceOwned(u8, alloc, saved, swap[0], swap[1]);
+        defer alloc.free(bytes);
+        var tree = try std.json.parseFromSlice(std.json.Value, alloc, bytes, .{});
+        defer tree.deinit();
+        try std.testing.expectError(error.InvalidSessionFormat, parseProviderReplay(alloc, tree.value));
+    }
 }
 
 /// Writes `calls` as the JSON array durable history stores them in.
@@ -3068,8 +3472,9 @@ fn parseToolResultWith(
             try exactObject(value, &(v4_keys.* ++ [_][]const u8{"tool_image_handle"}))
         else
             try exactObject(value, v4_keys), .extended = true },
-        // Versions 11 (D93) and 12 (D94) changed only the execution's keys.
-        10, 11, 12 => blk: {
+        // Versions 11 (D93), 12 (D94), 13 (D103) and 14 (D106) changed only
+        // the execution's keys.
+        10, 11, 12, 13, 14 => blk: {
             const keys = v4_keys.* ++ [_][]const u8{"review_feedback"};
             break :blk .{ .object = if (value == .object and value.object.contains("tool_images"))
                 try exactObject(value, &(keys ++ [_][]const u8{"tool_images"}))
@@ -3269,7 +3674,7 @@ fn writeToolImagesTo(writer: *std.Io.Writer, images: []const types.ToolImage, na
             try writeJsonString(writer, &image.name.?);
             try writer.writeAll(",\"dropped\":true");
         } else if (naming and image.name != null) {
-            const size = std.base64.standard.Decoder.calcSizeForSlice(image.data) catch return error.InvalidImage;
+            const size = @import("../shared/base64_decode.zig").standard.calcSizeForSlice(image.data) catch return error.InvalidImage;
             try writer.writeAll(",\"inline_ref\":");
             try writeJsonString(writer, &image.name.?);
             try writer.print(",\"inline_size\":{d}", .{size});
@@ -3388,8 +3793,8 @@ fn parseNamedToolImage(alloc: Allocator, object: std.json.ObjectMap, sources: Im
     const bytes = resolved orelse return ownedToolImage(alloc, try alloc.dupe(u8, ""), mime_type, source_ref, name);
     defer alloc.free(bytes);
     if (bytes.len != size) return error.InvalidSessionFormat;
-    const encoded = try alloc.alloc(u8, std.base64.standard.Encoder.calcSize(bytes.len));
-    _ = std.base64.standard.Encoder.encode(encoded, bytes);
+    const encoded = try alloc.alloc(u8, std.base64.Base64Encoder.init(std.base64.standard_alphabet_chars, '=').calcSize(bytes.len));
+    _ = std.base64.Base64Encoder.init(std.base64.standard_alphabet_chars, '=').encode(encoded, bytes);
     // The same admission as an image written inline.
     image_data.validateImage(alloc, encoded, mime_type) catch |err| {
         alloc.free(encoded);
@@ -3817,7 +4222,7 @@ fn parseHexIdentifier(hex: []const u8) ![16]u8 {
     return result;
 }
 
-noinline fn writeOptionalDurableBytes(writer: *std.Io.Writer, value: anytype) !void {
+noinline fn writeOptionalDurableBytes(writer: *std.Io.Writer, value: ?[]const u8) !void {
     if (value) |bytes| {
         try writeDurableBytes(writer, bytes);
     } else {
@@ -3834,7 +4239,7 @@ fn writeOptionalU32(writer: *std.Io.Writer, value: ?u32) !void {
 }
 
 noinline fn writeJsonString(writer: *std.Io.Writer, bytes: []const u8) !void {
-    try std.json.Stringify.value(bytes, .{}, writer);
+    try text_utils.writeJsonCompact(bytes, writer);
 }
 
 noinline fn validateSessionId(value: []const u8) !void {
@@ -3859,7 +4264,7 @@ fn validateWorkspaceRoot(value: []const u8) !void {
 }
 
 fn validateModel(value: []const u8) !void {
-    if (value.len == 0 or value.len > 1024 or !std.unicode.utf8ValidateSlice(value)) {
+    if (value.len == 0 or value.len > durable_model.max_bytes or !std.unicode.utf8ValidateSlice(value)) {
         return error.InvalidDurableField;
     }
     if (std.ascii.isWhitespace(value[0]) or std.ascii.isWhitespace(value[value.len - 1])) {
@@ -4177,7 +4582,7 @@ test "durable tool image validation preserves the session format error contract"
             .provider_native = false,
             .created_at_ms = 0,
             .tool_images = &images,
-        }, .durable, {}));
+        }, .durable, false));
     }
 }
 
@@ -4624,6 +5029,28 @@ test "durable session IDs reject unsafe basenames" {
     try std.testing.expectError(error.InvalidDurableField, validateSessionId(&too_long));
 }
 
+test "session metadata reads its text only from JSON strings" {
+    const alloc = std.testing.allocator;
+    const saved = "{\"schema_version\":4,\"id\":\"s1\",\"origin_workspace_root\":\"/o\",\"workspace_root\":\"/w\",\"created_at_ms\":1,\"updated_at_ms\":1,\"conversation_language\":\"en\",\"provider\":\"gateway\",\"model\":\"m\",\"effort\":\"high\",\"fast_mode\":false,\"title\":\"t\",\"subagent_child\":false}";
+    var parsed = try decodeSessionMetadata(alloc, saved);
+    try std.testing.expectEqualStrings("/w", parsed.value.workspace_root);
+    parsed.deinit();
+    // Each text as an array of its UTF-8 bytes, which no JSON writer saves.
+    for ([_][2][]const u8{
+        .{ "\"s1\"", "[115,49]" },
+        .{ "\"/o\"", "[47,111]" },
+        .{ "\"/w\"", "[47,119]" },
+        .{ "\"en\"", "[101,110]" },
+        .{ "\"m\"", "[109]" },
+        .{ "\"high\"", "[104,105,103,104]" },
+        .{ "\"t\"", "[116]" },
+    }) |swap| {
+        const bytes = try std.mem.replaceOwned(u8, alloc, saved, swap[0], swap[1]);
+        defer alloc.free(bytes);
+        try std.testing.expectError(error.InvalidSessionMetadata, decodeSessionMetadata(alloc, bytes));
+    }
+}
+
 test "durable state rejects invalid metadata fields before returning" {
     const alloc = std.testing.allocator;
     const invalid_documents = [_][]const u8{
@@ -4679,7 +5106,7 @@ test "review feedback durable codec rejects invalid provenance and unknown field
     result.review_feedback = true;
     var encoded: std.Io.Writer.Allocating = .init(alloc);
     defer encoded.deinit();
-    try writeExecutionToolResult(&encoded.writer, result, .durable, {});
+    try writeExecutionToolResult(&encoded.writer, result, .durable, false);
     var parsed = try std.json.parseFromSlice(std.json.Value, alloc, encoded.written(), .{});
     defer parsed.deinit();
     const cases = [_]struct { status: []const u8, provider_native: bool, marker: std.json.Value }{
@@ -4705,7 +5132,7 @@ test "review feedback durable codec rejects invalid provenance and unknown field
         invalid.provider_native = native;
         try std.testing.expectError(
             error.InvalidSessionFormat,
-            writeExecutionToolResult(&encoded.writer, invalid, .durable, {}),
+            writeExecutionToolResult(&encoded.writer, invalid, .durable, false),
         );
     }
 }
@@ -4717,7 +5144,7 @@ test "review feedback defaults old durable results without inspecting output" {
     result.output = @constCast("Security review held this action.");
     var encoded: std.Io.Writer.Allocating = .init(alloc);
     defer encoded.deinit();
-    try writeExecutionToolResult(&encoded.writer, result, .durable, {});
+    try writeExecutionToolResult(&encoded.writer, result, .durable, false);
     var parsed = try std.json.parseFromSlice(std.json.Value, alloc, encoded.written(), .{});
     defer parsed.deinit();
     try std.testing.expect(parsed.value.object.swapRemove("review_feedback"));
@@ -4734,6 +5161,39 @@ test "review feedback defaults old durable results without inspecting output" {
     }
     try parsed.value.object.put(parsed.arena.allocator(), "review_feedback", .{ .bool = true });
     try std.testing.expectError(error.InvalidSessionFormat, parseToolResult(alloc, parsed.value, 9));
+}
+
+test "a provider replay keeps a 300 and a 1024 byte model ID through the history codec and refuses 1025" {
+    const alloc = std.testing.allocator;
+    const parts = "[{\"type\":\"reasoning\",\"text\":\"kept\"}]";
+    inline for (.{ 300, 1024 }) |length| {
+        const replay: types.ProviderReplay = .{ .source = .{ .provider = .gateway, .model = text_utils.repeat("m", length) }, .parts_json = parts };
+        const turn: session.HistoryTurn = .{ .assistant = .{
+            .provider_replay = replay,
+            .user = .{ .text = @constCast("say hello") },
+            .assistant = @constCast("done"),
+        } };
+        var encoded: std.Io.Writer.Allocating = .init(alloc);
+        defer encoded.deinit();
+        try writeHistoryTurn(&encoded.writer, turn);
+        var parsed = try std.json.parseFromSlice(std.json.Value, alloc, encoded.written(), .{});
+        defer parsed.deinit();
+        const decoded = try parseHistoryTurn(alloc, parsed.value);
+        defer session.freeHistoryTurn(alloc, decoded);
+        try std.testing.expectEqualStrings(replay.source.model, decoded.assistant.provider_replay.?.source.model);
+    }
+    const too_long: types.ProviderReplay = .{ .source = .{ .provider = .gateway, .model = text_utils.repeat("m", 1025) }, .parts_json = parts };
+    const refused_turn: session.HistoryTurn = .{ .assistant = .{
+        .provider_replay = too_long,
+        .user = .{ .text = @constCast("say hello") },
+        .assistant = @constCast("done"),
+    } };
+    var refused: std.Io.Writer.Allocating = .init(alloc);
+    defer refused.deinit();
+    try writeHistoryTurn(&refused.writer, refused_turn);
+    var refused_parsed = try std.json.parseFromSlice(std.json.Value, alloc, refused.written(), .{});
+    defer refused_parsed.deinit();
+    try std.testing.expectError(error.InvalidSessionFormat, parseHistoryTurn(alloc, refused_parsed.value));
 }
 
 test "execution memory codec preserves feedback and reads v1 results without it" {
@@ -5075,6 +5535,328 @@ test "execution memory codec writes the runtime context only for the turn that c
         defer session.freeExecutionMemory(alloc, execution);
         try std.testing.expectEqual(@as(usize, 2), execution.runtime_context.?.len);
         try std.testing.expectEqualStrings("b", execution.runtime_context.?[1]);
+    }
+}
+
+test "execution memory codec writes the toolbox menu and noted hash only for a turn that has them (D103)" {
+    const alloc = std.testing.allocator;
+    var calls = [_]session.ToolCall{.{ .id = "call_menu", .name = "read_file", .arguments_json = "{}" }};
+    var results = [_]session.PersistedToolResult{.{
+        .tool_call_id = @constCast("call_menu"),
+        .tool_name = @constCast("read_file"),
+        .status = .success,
+        .output = @constCast("ok"),
+        .output_bytes = 2,
+        .stored_output_bytes = 2,
+    }};
+    var steps = [_]session.ToolExecutionStep{.{ .tool_calls = calls[0..], .tool_results = results[0..] }};
+    var captured = [_][]u8{@constCast("Runtime context: permission mode is ask.")};
+    var notes = [_]types.PersistedContextNote{.{ .text = @constCast("toolbox change"), .after_tool_step_count = 0 }};
+    // A hash past an i64, which JSON readers keep only as digits.
+    const menu: types.SavedToolboxMenu = .{ .text = @constCast("lead\n- review\n- fixture"), .entries_hash = std.math.maxInt(u64) };
+    const noted: types.ToolboxNoted = .{ .entries_hash = 7, .compaction_count = 2 };
+    const Case = struct { menu: bool, noted: bool, runtime: bool, notes: bool, version: []const u8 };
+    for ([_]Case{
+        .{ .menu = false, .noted = false, .runtime = false, .notes = false, .version = "\"schema_version\":10" },
+        .{ .menu = false, .noted = false, .runtime = true, .notes = true, .version = "\"schema_version\":12" },
+        .{ .menu = true, .noted = false, .runtime = false, .notes = false, .version = "\"schema_version\":13" },
+        .{ .menu = false, .noted = true, .runtime = false, .notes = true, .version = "\"schema_version\":13" },
+        .{ .menu = true, .noted = true, .runtime = true, .notes = true, .version = "\"schema_version\":13" },
+    }) |case| {
+        const turn: session.HistoryTurn = .{ .assistant = .{
+            .user = .{ .text = @constCast("prompt") },
+            .assistant = @constCast("done"),
+            .execution = .{
+                .tool_steps = steps[0..],
+                .context_notes = if (case.notes) notes[0..] else &.{},
+                .runtime_context = if (case.runtime) captured[0..] else null,
+                .toolbox_menu = if (case.menu) menu else null,
+                .toolbox_noted = if (case.noted) noted else null,
+            },
+        } };
+        var encoded: std.Io.Writer.Allocating = .init(alloc);
+        defer encoded.deinit();
+        try writeHistoryTurn(&encoded.writer, turn);
+        if (std.mem.find(u8, encoded.written(), case.version) == null) {
+            std.debug.print("expected {s} in {s}\n", .{ case.version, encoded.written() });
+            return error.TestUnexpectedResult;
+        }
+        try std.testing.expectEqual(case.menu or case.noted, std.mem.find(u8, encoded.written(), "\"toolbox_menu\"") != null);
+        var parsed = try std.json.parseFromSlice(std.json.Value, alloc, encoded.written(), .{});
+        defer parsed.deinit();
+        const decoded = parseHistoryTurn(alloc, parsed.value) catch |err| {
+            std.debug.print("case did not parse ({s}): {s}\n", .{ @errorName(err), encoded.written() });
+            return err;
+        };
+        defer session.freeHistoryTurn(alloc, decoded);
+        const execution = decoded.assistant.execution;
+        try std.testing.expectEqual(@as(usize, 1), execution.tool_steps.len);
+        try std.testing.expectEqual(@as(usize, @intFromBool(case.notes)), execution.context_notes.len);
+        try std.testing.expectEqual(case.runtime, execution.runtime_context != null);
+        if (case.menu) {
+            try std.testing.expectEqualStrings(menu.text, execution.toolbox_menu.?.text);
+            try std.testing.expectEqual(menu.entries_hash, execution.toolbox_menu.?.entries_hash);
+        } else {
+            try std.testing.expect(execution.toolbox_menu == null);
+        }
+        try std.testing.expectEqual(if (case.noted) noted else null, execution.toolbox_noted);
+        // fx's own state for the model, never shown.
+        var shown: std.Io.Writer.Allocating = .init(alloc);
+        defer shown.deinit();
+        try writeExecutionMemoryJson(&shown.writer, turn.assistant.execution, .presentation);
+        try std.testing.expect(std.mem.find(u8, shown.written(), "toolbox") == null);
+    }
+
+    // Only version 13 names them, always both, each whole; older versions
+    // still read.
+    for ([_]struct { json: []const u8, rejected: ?anyerror = null }{
+        .{ .json = "{\"schema_version\":13,\"tool_steps\":[],\"files\":[],\"steering\":[],\"context_notes\":[],\"runtime_context\":null,\"toolbox_menu\":{\"text\":\"m\",\"entries_hash\":5},\"toolbox_noted\":null,\"turn_summary\":null}" },
+        .{ .json = "{\"schema_version\":13,\"tool_steps\":[],\"files\":[],\"steering\":[],\"context_notes\":[],\"runtime_context\":[\"a\"],\"toolbox_menu\":null,\"toolbox_noted\":{\"entries_hash\":5,\"compaction_count\":0},\"turn_summary\":null}" },
+        .{ .json = "{\"schema_version\":13,\"tool_steps\":[],\"files\":[],\"steering\":[],\"context_notes\":[],\"runtime_context\":null,\"toolbox_menu\":{\"text\":\"m\",\"entries_hash\":5},\"turn_summary\":null}", .rejected = error.InvalidSessionFormat },
+        .{ .json = "{\"schema_version\":13,\"tool_steps\":[],\"files\":[],\"steering\":[],\"context_notes\":[],\"runtime_context\":null,\"toolbox_menu\":{\"text\":\"m\"},\"toolbox_noted\":null,\"turn_summary\":null}", .rejected = error.InvalidSessionFormat },
+        .{ .json = "{\"schema_version\":13,\"tool_steps\":[],\"files\":[],\"steering\":[],\"context_notes\":[],\"runtime_context\":null,\"toolbox_menu\":{\"text\":1,\"entries_hash\":5},\"toolbox_noted\":null,\"turn_summary\":null}", .rejected = error.InvalidDurableBytes },
+        .{ .json = "{\"schema_version\":13,\"tool_steps\":[],\"files\":[],\"steering\":[],\"context_notes\":[],\"runtime_context\":null,\"toolbox_menu\":null,\"toolbox_noted\":{\"entries_hash\":-1,\"compaction_count\":0},\"turn_summary\":null}", .rejected = error.InvalidSessionFormat },
+        .{ .json = "{\"schema_version\":13,\"tool_steps\":[],\"files\":[],\"steering\":[],\"context_notes\":[],\"runtime_context\":[],\"toolbox_menu\":null,\"toolbox_noted\":null,\"turn_summary\":null}", .rejected = error.InvalidSessionFormat },
+        .{ .json = "{\"schema_version\":12,\"tool_steps\":[],\"files\":[],\"steering\":[],\"context_notes\":[],\"runtime_context\":[\"a\"],\"toolbox_menu\":null,\"toolbox_noted\":null,\"turn_summary\":null}", .rejected = error.InvalidSessionFormat },
+        .{ .json = "{\"schema_version\":12,\"tool_steps\":[],\"files\":[],\"steering\":[],\"context_notes\":[],\"runtime_context\":[\"a\"],\"turn_summary\":null}" },
+        .{ .json = "{\"schema_version\":11,\"tool_steps\":[],\"files\":[],\"steering\":[],\"context_notes\":[],\"turn_summary\":null}" },
+        .{ .json = "{\"schema_version\":10,\"tool_steps\":[],\"files\":[],\"steering\":[],\"turn_summary\":null}" },
+    }) |case| {
+        var parsed = try std.json.parseFromSlice(std.json.Value, alloc, case.json, .{});
+        defer parsed.deinit();
+        if (case.rejected) |expected| {
+            try std.testing.expectError(expected, parseExecutionMemory(alloc, parsed.value));
+            continue;
+        }
+        const execution = parseExecutionMemory(alloc, parsed.value) catch |err| {
+            std.debug.print("case did not parse ({s}): {s}\n", .{ @errorName(err), case.json });
+            return err;
+        };
+        defer session.freeExecutionMemory(alloc, execution);
+        const names_menu = std.mem.find(u8, case.json, "\"toolbox_menu\":{") != null;
+        try std.testing.expectEqual(names_menu, execution.toolbox_menu != null);
+        if (names_menu) try std.testing.expectEqualStrings("m", execution.toolbox_menu.?.text);
+    }
+}
+
+test "execution memory codec writes a turn's effort only when the turn saved one (D106)" {
+    const alloc = std.testing.allocator;
+    var captured = [_][]u8{@constCast("Runtime context: permission mode is ask.")};
+    const effort = types.ReasoningEffort.literal;
+    const Case = struct { effort: ?types.ReasoningEffort, update: ?types.ReasoningEffort = null, runtime: bool, version: []const u8, field: ?[]const u8 };
+    for ([_]Case{
+        .{ .effort = null, .runtime = false, .version = "\"schema_version\":10", .field = null },
+        .{ .effort = null, .runtime = true, .version = "\"schema_version\":12", .field = null },
+        .{ .effort = effort("low"), .runtime = false, .version = "\"schema_version\":14", .field = "\"toolbox_menu\":null,\"toolbox_noted\":null,\"turn_effort\":\"low\",\"effort_update\":null" },
+        .{ .effort = effort("low"), .update = effort("low"), .runtime = false, .version = "\"schema_version\":14", .field = "\"turn_effort\":\"low\",\"effort_update\":\"low\"" },
+        .{ .effort = .auto, .update = effort("medium"), .runtime = false, .version = "\"schema_version\":14", .field = "\"turn_effort\":\"auto\",\"effort_update\":\"medium\"" },
+        .{ .effort = effort("high"), .runtime = true, .version = "\"schema_version\":14", .field = "\"turn_effort\":\"high\"" },
+    }) |case| {
+        const turn: session.HistoryTurn = .{ .assistant = .{
+            .user = .{ .text = @constCast("prompt") },
+            .assistant = @constCast("done"),
+            .execution = .{
+                .runtime_context = if (case.runtime) captured[0..] else null,
+                .turn_effort = case.effort,
+                .effort_update = case.update,
+            },
+        } };
+        var encoded: std.Io.Writer.Allocating = .init(alloc);
+        defer encoded.deinit();
+        try writeHistoryTurn(&encoded.writer, turn);
+        if (std.mem.find(u8, encoded.written(), case.version) == null) {
+            std.debug.print("expected {s} in {s}\n", .{ case.version, encoded.written() });
+            return error.TestUnexpectedResult;
+        }
+        if (case.field) |field| {
+            try std.testing.expect(std.mem.find(u8, encoded.written(), field) != null);
+        } else {
+            try std.testing.expect(std.mem.find(u8, encoded.written(), "turn_effort") == null);
+        }
+        try std.testing.expectEqual(case.effort != null or case.runtime, executionUsesNotesSchema(turn.assistant.execution));
+        var parsed = try std.json.parseFromSlice(std.json.Value, alloc, encoded.written(), .{});
+        defer parsed.deinit();
+        const decoded = try parseHistoryTurn(alloc, parsed.value);
+        defer session.freeHistoryTurn(alloc, decoded);
+        const execution = decoded.assistant.execution;
+        if (case.effort) |want| {
+            try std.testing.expect(execution.turn_effort.?.eql(want));
+        } else {
+            try std.testing.expect(execution.turn_effort == null);
+        }
+        if (case.update) |want| {
+            try std.testing.expect(execution.effort_update.?.eql(want));
+        } else {
+            try std.testing.expect(execution.effort_update == null);
+        }
+        try std.testing.expectEqual(case.runtime, execution.runtime_context != null);
+        try std.testing.expect(execution.toolbox_menu == null and execution.toolbox_noted == null);
+        var shown: std.Io.Writer.Allocating = .init(alloc);
+        defer shown.deinit();
+        try writeExecutionMemoryJson(&shown.writer, turn.assistant.execution, .presentation);
+        try std.testing.expect(std.mem.find(u8, shown.written(), "turn_effort") == null);
+    }
+
+    // An interrupted turn with nothing else saves its effort too.
+    const interrupted: session.HistoryTurn = .{ .interrupted = .{
+        .user = .{ .text = @constCast("prompt") },
+        .execution = .{ .turn_effort = effort("low"), .effort_update = effort("low") },
+    } };
+    var interrupted_encoded: std.Io.Writer.Allocating = .init(alloc);
+    defer interrupted_encoded.deinit();
+    try writeHistoryTurn(&interrupted_encoded.writer, interrupted);
+    try std.testing.expect(std.mem.find(u8, interrupted_encoded.written(), "\"turn_effort\":\"low\",\"effort_update\":\"low\"") != null);
+
+    // Only version 14 names them, with every key version 13 names, and a
+    // readable value; older versions read as before.
+    const keys13 = "\"schema_version\":14,\"tool_steps\":[],\"files\":[],\"steering\":[],\"context_notes\":[],";
+    for ([_]struct { json: []const u8, effort: ?[]const u8 = null, valid: bool }{
+        .{ .json = "{" ++ keys13 ++ "\"runtime_context\":null,\"toolbox_menu\":null,\"toolbox_noted\":null,\"turn_effort\":\"xhigh\",\"effort_update\":null,\"turn_summary\":null}", .effort = "xhigh", .valid = true },
+        .{ .json = "{" ++ keys13 ++ "\"runtime_context\":[\"a\"],\"toolbox_menu\":{\"text\":\"m\",\"entries_hash\":5},\"toolbox_noted\":null,\"turn_effort\":\"auto\",\"effort_update\":null,\"turn_summary\":null}", .effort = "auto", .valid = true },
+        .{ .json = "{" ++ keys13 ++ "\"runtime_context\":null,\"toolbox_menu\":null,\"toolbox_noted\":null,\"turn_effort\":\"!!\",\"effort_update\":null,\"turn_summary\":null}", .valid = false },
+        .{ .json = "{" ++ keys13 ++ "\"runtime_context\":null,\"toolbox_menu\":null,\"toolbox_noted\":null,\"turn_effort\":\"low\",\"effort_update\":\"!!\",\"turn_summary\":null}", .valid = false },
+        .{ .json = "{" ++ keys13 ++ "\"runtime_context\":null,\"toolbox_menu\":null,\"toolbox_noted\":null,\"turn_effort\":\"low\",\"turn_summary\":null}", .valid = false },
+        .{ .json = "{" ++ keys13 ++ "\"runtime_context\":null,\"toolbox_menu\":null,\"toolbox_noted\":null,\"turn_effort\":null,\"effort_update\":null,\"turn_summary\":null}", .valid = false },
+        .{ .json = "{" ++ keys13 ++ "\"runtime_context\":[],\"toolbox_menu\":null,\"toolbox_noted\":null,\"turn_effort\":\"low\",\"effort_update\":null,\"turn_summary\":null}", .valid = false },
+        // Version 14 names the toolbox keys too.
+        .{ .json = "{" ++ keys13 ++ "\"runtime_context\":null,\"turn_effort\":\"low\",\"effort_update\":null,\"turn_summary\":null}", .valid = false },
+        .{ .json = "{\"schema_version\":13,\"tool_steps\":[],\"files\":[],\"steering\":[],\"context_notes\":[],\"runtime_context\":null,\"toolbox_menu\":null,\"toolbox_noted\":null,\"turn_effort\":\"low\",\"effort_update\":null,\"turn_summary\":null}", .valid = false },
+        .{ .json = "{\"schema_version\":12,\"tool_steps\":[],\"files\":[],\"steering\":[],\"context_notes\":[],\"runtime_context\":[\"a\"],\"turn_effort\":\"low\",\"turn_summary\":null}", .valid = false },
+        .{ .json = "{\"schema_version\":12,\"tool_steps\":[],\"files\":[],\"steering\":[],\"context_notes\":[],\"runtime_context\":[\"a\"],\"turn_summary\":null}", .valid = true },
+        .{ .json = "{\"schema_version\":11,\"tool_steps\":[],\"files\":[],\"steering\":[],\"context_notes\":[],\"turn_summary\":null}", .valid = true },
+        .{ .json = "{\"schema_version\":10,\"tool_steps\":[],\"files\":[],\"steering\":[],\"turn_summary\":null}", .valid = true },
+    }) |case| {
+        var parsed = try std.json.parseFromSlice(std.json.Value, alloc, case.json, .{});
+        defer parsed.deinit();
+        if (!case.valid) {
+            try std.testing.expectError(error.InvalidSessionFormat, parseExecutionMemory(alloc, parsed.value));
+            continue;
+        }
+        const execution = try parseExecutionMemory(alloc, parsed.value);
+        defer session.freeExecutionMemory(alloc, execution);
+        if (case.effort) |label| {
+            try std.testing.expectEqualStrings(label, execution.turn_effort.?.label());
+        } else {
+            try std.testing.expect(execution.turn_effort == null);
+        }
+    }
+}
+
+test "a turn with toolbox records and an effort round-trips at version 14; toolbox alone stays 13 (D103, D106)" {
+    const alloc = std.testing.allocator;
+    const effort = types.ReasoningEffort.literal;
+    const menu: types.SavedToolboxMenu = .{ .text = @constCast("lead\n- review"), .entries_hash = std.math.maxInt(u64) };
+    const noted: types.ToolboxNoted = .{ .entries_hash = 7, .compaction_count = 2 };
+    var captured = [_][]u8{@constCast("Runtime context: permission mode is ask.")};
+    const Case = struct { toolbox: bool, effort: bool, version: []const u8 };
+    for ([_]Case{
+        .{ .toolbox = true, .effort = true, .version = "\"schema_version\":14" },
+        .{ .toolbox = true, .effort = false, .version = "\"schema_version\":13" },
+        .{ .toolbox = false, .effort = true, .version = "\"schema_version\":14" },
+    }) |case| {
+        const turn: session.HistoryTurn = .{ .assistant = .{
+            .user = .{ .text = @constCast("prompt") },
+            .assistant = @constCast("done"),
+            .execution = .{
+                .runtime_context = captured[0..],
+                .toolbox_menu = if (case.toolbox) menu else null,
+                .toolbox_noted = if (case.toolbox) noted else null,
+                .turn_effort = if (case.effort) effort("low") else null,
+                .effort_update = if (case.effort) effort("low") else null,
+            },
+        } };
+        var encoded: std.Io.Writer.Allocating = .init(alloc);
+        defer encoded.deinit();
+        try writeHistoryTurn(&encoded.writer, turn);
+        if (std.mem.find(u8, encoded.written(), case.version) == null) {
+            std.debug.print("expected {s} in {s}\n", .{ case.version, encoded.written() });
+            return error.TestUnexpectedResult;
+        }
+        // Version 13 keeps its exact keys: no effort key in it.
+        try std.testing.expectEqual(case.effort, std.mem.find(u8, encoded.written(), "\"turn_effort\"") != null);
+        var parsed = try std.json.parseFromSlice(std.json.Value, alloc, encoded.written(), .{});
+        defer parsed.deinit();
+        const decoded = try parseHistoryTurn(alloc, parsed.value);
+        defer session.freeHistoryTurn(alloc, decoded);
+        const execution = decoded.assistant.execution;
+        if (case.toolbox) {
+            try std.testing.expectEqualStrings(menu.text, execution.toolbox_menu.?.text);
+            try std.testing.expectEqual(menu.entries_hash, execution.toolbox_menu.?.entries_hash);
+            try std.testing.expectEqual(@as(?types.ToolboxNoted, noted), execution.toolbox_noted);
+        } else {
+            try std.testing.expect(execution.toolbox_menu == null and execution.toolbox_noted == null);
+        }
+        if (case.effort) {
+            try std.testing.expectEqualStrings("low", execution.turn_effort.?.label());
+            try std.testing.expectEqualStrings("low", execution.effort_update.?.label());
+        } else {
+            try std.testing.expect(execution.turn_effort == null and execution.effort_update == null);
+        }
+        try std.testing.expectEqualStrings(captured[0], execution.runtime_context.?[0]);
+        // Writing the decoded turn again gives the same bytes.
+        const again: session.HistoryTurn = .{ .assistant = .{ .user = .{ .text = @constCast("prompt") }, .assistant = @constCast("done"), .execution = execution } };
+        var reencoded: std.Io.Writer.Allocating = .init(alloc);
+        defer reencoded.deinit();
+        try writeHistoryTurn(&reencoded.writer, again);
+        try std.testing.expectEqualStrings(encoded.written(), reencoded.written());
+    }
+}
+
+test "a turn at version 14 reads its tool results back, with or without toolbox records (D106)" {
+    // Version 14 kept the tool result keys of version 13, so a saved turn
+    // with an effort and a tool step must resume.
+    const alloc = std.testing.allocator;
+    const effort = types.ReasoningEffort.literal;
+    const menu: types.SavedToolboxMenu = .{ .text = @constCast("lead\n- review"), .entries_hash = 7 };
+    const noted: types.ToolboxNoted = .{ .entries_hash = 7, .compaction_count = 0 };
+    const Case = struct { toolbox: bool, effort: bool, version: []const u8 };
+    for ([_]Case{
+        .{ .toolbox = false, .effort = true, .version = "\"schema_version\":14" },
+        .{ .toolbox = true, .effort = true, .version = "\"schema_version\":14" },
+        .{ .toolbox = true, .effort = false, .version = "\"schema_version\":13" },
+    }) |case| {
+        var calls = [_]session.ToolCall{.{ .id = "call", .name = "read_file", .arguments_json = "{}" }};
+        var results = [_]session.PersistedToolResult{persistedResultForTest("call", "read_file")};
+        var steps = [_]session.ToolExecutionStep{.{ .tool_calls = &calls, .tool_results = &results }};
+        const turn: session.HistoryTurn = .{ .assistant = .{
+            .user = .{ .text = @constCast("read") },
+            .assistant = @constCast("done"),
+            .execution = .{
+                .tool_steps = &steps,
+                .toolbox_menu = if (case.toolbox) menu else null,
+                .toolbox_noted = if (case.toolbox) noted else null,
+                .turn_effort = if (case.effort) effort("low") else null,
+                .effort_update = if (case.effort) effort("low") else null,
+            },
+        } };
+        var encoded: std.Io.Writer.Allocating = .init(alloc);
+        defer encoded.deinit();
+        try writeHistoryTurn(&encoded.writer, turn);
+        if (std.mem.find(u8, encoded.written(), case.version) == null) {
+            std.debug.print("expected {s} in {s}\n", .{ case.version, encoded.written() });
+            return error.TestUnexpectedResult;
+        }
+        var parsed = try std.json.parseFromSlice(std.json.Value, alloc, encoded.written(), .{});
+        defer parsed.deinit();
+        const decoded = try parseHistoryTurn(alloc, parsed.value);
+        defer session.freeHistoryTurn(alloc, decoded);
+        const execution = decoded.assistant.execution;
+        try std.testing.expectEqual(@as(usize, 1), execution.tool_steps.len);
+        try std.testing.expectEqualStrings("call", execution.tool_steps[0].tool_results[0].tool_call_id);
+        try std.testing.expectEqualStrings("stale", execution.tool_steps[0].tool_results[0].output);
+        try std.testing.expectEqual(case.toolbox, execution.toolbox_menu != null);
+        if (case.effort) {
+            try std.testing.expectEqualStrings("low", execution.turn_effort.?.label());
+            try std.testing.expectEqualStrings("low", execution.effort_update.?.label());
+        } else {
+            try std.testing.expect(execution.turn_effort == null and execution.effort_update == null);
+        }
+        // Writing the decoded turn again gives the same bytes.
+        const again: session.HistoryTurn = .{ .assistant = .{ .user = .{ .text = @constCast("read") }, .assistant = @constCast("done"), .execution = execution } };
+        var reencoded: std.Io.Writer.Allocating = .init(alloc);
+        defer reencoded.deinit();
+        try writeHistoryTurn(&reencoded.writer, again);
+        try std.testing.expectEqualStrings(encoded.written(), reencoded.written());
     }
 }
 
@@ -6424,6 +7206,10 @@ test "durable session optional fields handle fuzzed ownership paths" {
     }) ++ @import("fuzz_corpus").session_optional_fields.*) });
 }
 
+test "every saved input of the session_optional_fields fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").session_optional_fields);
+}
+
 test "per-turn work provenance parser handles fuzzed ownership paths" {
     // The fourth to sixth seeds hold context notes (schema 11, D93) and a
     // saved runtime context (schema 12, D94).
@@ -6437,6 +7223,10 @@ test "per-turn work provenance parser handles fuzzed ownership paths" {
         "",
         "{}",
     }) ++ @import("fuzz_corpus").session_work_provenance.*) });
+}
+
+test "every saved input of the session_work_provenance fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").session_work_provenance);
 }
 
 fn fuzzWorkProvenanceHistoryTurn(_: void, smith: *std.testing.Smith) !void {

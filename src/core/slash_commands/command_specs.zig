@@ -1,5 +1,4 @@
 const std = @import("std");
-const io_mod = @import("../shared/io.zig");
 const display_width = @import("../shared/display_width.zig");
 const fuzzy_match = @import("../shared/fuzzy_match.zig");
 const list_window = @import("../shared/list_window.zig");
@@ -33,6 +32,8 @@ pub const TopLevelKind = enum {
     workspace,
     config,
     completion,
+    hook,
+    mod,
 };
 
 pub const SlashKind = enum {
@@ -61,6 +62,9 @@ pub const SlashKind = enum {
     usage,
     undo,
     mcp,
+    hook,
+    trust,
+    mods,
     skills,
     copy,
     feedback,
@@ -73,8 +77,10 @@ pub const SlashKind = enum {
     ultrafast,
     statusline,
     notifications,
+    theme,
     workspace,
     shell,
+    sandbox,
     version,
 };
 
@@ -205,6 +211,11 @@ pub const SlashPresentationCategory = enum {
     }
 };
 
+/// What `/compact` does, as the slash command menu says it. ACP clients and
+/// `fx status --json` show it with a capital letter
+/// (`output_contracts.StatusSnapshot.native_acp_commands`).
+pub const compact_description = "summarize context into a fresh window";
+
 pub const SlashSpec = struct {
     kind: SlashKind,
     command: []const u8,
@@ -284,18 +295,7 @@ pub const HelpMenu = struct {
     pub fn move(self: *HelpMenu, registry: SlashRegistry, query: []const u8, delta: i32, visible_items: u16) bool {
         const item_count = helpCatalogCountForCategory(registry, self.category, query);
         if (!self.active or item_count == 0) return false;
-
-        const current: i32 = @intCast(self.selected_index % item_count);
-        var next = current + delta;
-        if (next < 0) next = @as(i32, @intCast(item_count)) - 1;
-        if (next >= @as(i32, @intCast(item_count))) next = 0;
-        self.selected_index = @intCast(next);
-        self.window_start = list_window.updateEdgeStart(
-            self.window_start,
-            item_count,
-            self.selected_index,
-            @max(visible_items, 1),
-        );
+        list_window.advanceSelectionWithin(&self.selected_index, &self.window_start, item_count, delta, @max(visible_items, 1));
         return true;
     }
 
@@ -322,9 +322,12 @@ const HelpRole = enum {
     link,
 };
 
+/// False when `registry` leaves `kind` out, as the registry without mods does.
 pub fn matchesTopLevel(registry: TopLevelRegistry, token: []const u8, kind: TopLevelKind) bool {
-    const spec = topLevelSpec(registry, kind);
-    return matchesCommandToken(token, spec.token, spec.aliases);
+    for (registry.specs) |spec| {
+        if (spec.kind == kind) return matchesCommandToken(token, spec.token, spec.aliases);
+    }
+    return false;
 }
 
 pub fn matchesSlashExact(registry: SlashRegistry, cmd: []const u8, kind: SlashKind) bool {
@@ -707,6 +710,7 @@ pub fn argCompletionAnchor(prefix: []const u8) usize {
     if (argCompletionPrefix(prefix, "/launch") != null) return "/launch ".len;
     if (statuslineArgCompletionPrefix(prefix) != null) return "/statusline ".len;
     if (notificationsArgCompletionPrefix(prefix) != null) return "/sound ".len;
+    if (themeArgCompletionPrefix(prefix) != null) return "/theme ".len;
     if (permissionsArgCompletionPrefix(prefix) != null) return "/permissions ".len;
     if (workspaceArgCompletionPrefix(prefix) != null) return "/workspace ".len;
     if (allowlistArgCompletionAnchor(prefix)) |anchor| return anchor;
@@ -1027,6 +1031,10 @@ pub fn statuslineArgCompletionPrefix(prefix: []const u8) ?[]const u8 {
 
 pub fn notificationsArgCompletionPrefix(prefix: []const u8) ?[]const u8 {
     return argCompletionPrefix(prefix, "/sound");
+}
+
+pub fn themeArgCompletionPrefix(prefix: []const u8) ?[]const u8 {
+    return argCompletionPrefix(prefix, "/theme");
 }
 
 pub fn permissionsArgCompletionPrefix(prefix: []const u8) ?[]const u8 {
@@ -1715,7 +1723,8 @@ test "rendered top-level help is a complete CLI navigation page" {
     try std.testing.expect(std.mem.find(u8, text, "Choose the active model provider") != null);
     // `fx login --api-key` replaced the removed `fx setup`.
     try std.testing.expect(std.mem.find(u8, text, "Configure a Vercel AI Gateway API key") == null);
-    try std.testing.expect(std.mem.find(u8, text, "login [vercel|codex|grok] [--api-key]") != null);
+    try std.testing.expect(std.mem.find(u8, text, "login [provider] [--api-key]") != null);
+    try std.testing.expect(std.mem.find(u8, text, "logout [provider] [--disconnect]") != null);
     try std.testing.expect(std.mem.find(u8, text, "Choose a Vercel AI Gateway team") != null);
     try std.testing.expect(std.mem.find(u8, text, "Show Vercel AI Gateway credits") != null);
     try std.testing.expect(std.mem.find(u8, text, "Sign in to Vercel or a selected provider") == null);
@@ -1726,7 +1735,7 @@ test "rendered top-level help is a complete CLI navigation page" {
     try std.testing.expect(std.mem.find(u8, text, "-c, --continue") != null);
     try std.testing.expect(std.mem.find(u8, text, "-r") != null);
     try std.testing.expect(std.mem.find(u8, text, "-c, -r, --continue") == null);
-    try std.testing.expect(std.mem.find(u8, text, "--resume [last|<id>]") != null);
+    try std.testing.expect(std.mem.find(u8, text, "--resume [last|<id>|<folder>]") != null);
     try std.testing.expect(std.mem.find(u8, text, "--resume-last") == null);
     try std.testing.expect(std.mem.find(u8, text, "-v, --version") != null);
     try std.testing.expect(std.mem.find(u8, text, "Must appear before the command. Accepted names:") == null);
@@ -1736,7 +1745,7 @@ test "rendered top-level help is a complete CLI navigation page" {
     try std.testing.expect(std.mem.find(u8, text, "Examples:") != null);
     try std.testing.expect(std.mem.find(u8, text, "fx ask \"Explain the changes in this repository\"") != null);
     try std.testing.expect(std.mem.find(u8, text, "fx session resume last") != null);
-    try std.testing.expect(std.mem.find(u8, text, "session resume [last|id]") != null);
+    try std.testing.expect(std.mem.find(u8, text, "session resume [last|id|folder]") != null);
     try std.testing.expect(std.mem.find(u8, text, "fx status --json") != null);
     try std.testing.expect(std.mem.find(u8, text, "Run `fx <command> --help` for command-specific usage and options.") != null);
     try std.testing.expect(std.mem.find(u8, text, "command-specific options and examples") == null);
@@ -1788,7 +1797,7 @@ test "top-level help renders flags as compact aligned rows" {
     try std.testing.expect(lineContainsBoth(wide, "--context-limit <spec>", "Set name=bytes|off; repeatable"));
     try std.testing.expect(lineContainsBoth(wide, "--add-dir <path>", "Add a workspace directory; repeatable"));
     try std.testing.expect(lineContainsBoth(wide, "-c, --continue", "Resume the remembered workspace session"));
-    try std.testing.expect(lineContainsBoth(wide, "-r, --resume [last|<id>]", "Pick a saved session, or resume the latest or an exact ID"));
+    try std.testing.expect(lineContainsBoth(wide, "-r, --resume [last|<id>|<folder>]", "Pick a saved session, or resume the latest or an exact ID"));
     try std.testing.expect(std.mem.find(u8, wide, "Print the fx version and exit\n\nExamples:") != null);
     try std.testing.expect(std.mem.find(u8, wide, "List available models\n\n  teams") != null);
     try std.testing.expect(std.mem.find(u8, wide, "Show Vercel AI Gateway credits\n\n  usage") != null);
@@ -1861,7 +1870,7 @@ test "per-command help preserves long resume usage without debug recording" {
     const text = try renderTopLevelCommandHelp(std.testing.allocator, testTopLevelRegistry(), .@"resume");
     defer std.testing.allocator.free(text);
 
-    try std.testing.expect(std.mem.find(u8, text, "Usage:\n  fx session resume [last|<id>] | -r, --resume [last|<id>] | --continue | -c") != null);
+    try std.testing.expect(std.mem.find(u8, text, "Usage:\n  fx session resume [last|<id>|<folder>] | -r, --resume [last|<id>|<folder>] | --continue | -c") != null);
     try std.testing.expect(std.mem.find(u8, text, "Options:") != null);
     try std.testing.expect(std.mem.find(u8, text, "--record") == null);
 }
@@ -1949,14 +1958,46 @@ test "slash completion categories follow canonical entries" {
     try std.testing.expect(nthSlashCompletionCategory(registry, "/permissions ", 0) == null);
 }
 
+test "/theme completes the app's theme list with its descriptions" {
+    const themes = [_]mod_registry.ArgumentCompletion{
+        .{ .full = "/theme off", .description = "the terminal's own colors" },
+        .{ .full = "/theme geist", .description = "grays and teal" },
+        .{ .full = "/theme dotmatrix", .description = "olive greens" },
+    };
+    var registry = testSlashRegistry();
+    registry.argument_groups = .{ &.{}, &.{}, &themes };
+    try std.testing.expectEqual(@as(usize, 3), slashCompletionCount(registry, "/theme "));
+    try std.testing.expectEqualStrings("/theme off", nthSlashCompletion(registry, "/theme ", 0).?);
+    try std.testing.expectEqualStrings("off", nthSlashCompletionLabel(registry, "/theme ", 0).?);
+    try std.testing.expectEqualStrings("grays and teal", nthSlashCompletionDescription(registry, "/theme ", 1).?);
+    try std.testing.expectEqual(@as(usize, 1), slashCompletionCount(registry, "/theme do"));
+    try std.testing.expectEqualStrings("dotmatrix", nthSlashCompletionLabel(registry, "/theme do", 0).?);
+    try std.testing.expectEqual("/theme ".len, argCompletionAnchor("/theme be"));
+    try std.testing.expect(nthSlashCompletionCategory(registry, "/theme ", 0) == null);
+}
+
 test "help catalog groups visible commands and searches all command metadata" {
     const registry = testSlashRegistry();
 
-    try std.testing.expectEqual(@as(usize, 40), helpCatalogCount(registry, ""));
+    try std.testing.expectEqual(@as(usize, 45), helpCatalogCount(registry, ""));
     try std.testing.expectEqualStrings("/help", helpCatalogSpecAt(registry, "", 0).?.command);
     try std.testing.expectEqual(@as(usize, 5), helpCatalogCategoryCount(registry, "", .general));
-    try std.testing.expectEqual(@as(usize, 3), helpCatalogCount(registry, "appearance"));
+    try std.testing.expectEqual(@as(usize, 4), helpCatalogCount(registry, "appearance"));
     try std.testing.expectEqualStrings("/paste", helpCatalogSpecAt(registry, "clipboard", 0).?.command);
+}
+
+test "a help menu move starts from the rows a short terminal draws" {
+    const registry = testSlashRegistry();
+    var menu: HelpMenu = .{};
+    menu.open();
+    try std.testing.expect(helpCatalogCountForCategory(registry, menu.category, "") >= 6);
+
+    // Opened on the fifth command with six rows, the window starts at 0;
+    // three rows draw it from the third. Up stays inside the drawn rows.
+    menu.selected_index = 4;
+    try std.testing.expect(menu.move(registry, "", -1, 3));
+    try std.testing.expectEqual(@as(usize, 3), menu.selected_index);
+    try std.testing.expectEqual(@as(usize, 2), menu.window_start);
 }
 
 test "help menu selection follows the filtered catalog without executing commands" {
@@ -2262,7 +2303,7 @@ test "slash completion labels strip argument prefixes" {
 }
 
 test "slash completion descriptions follow completion matches" {
-    try std.testing.expectEqual(@as(usize, 1), slashCompletionCount(testSlashRegistry(), "/mo"));
+    try std.testing.expectEqual(@as(usize, 2), slashCompletionCount(testSlashRegistry(), "/mo"));
     try std.testing.expectEqualStrings("/model", nthSlashCompletion(testSlashRegistry(), "/mo", 0).?);
     try std.testing.expectEqualStrings("choose what model and reasoning effort to use", nthSlashCompletionDescription(testSlashRegistry(), "/mo", 0).?);
     try std.testing.expectEqualStrings("start a fresh conversation while keeping managed processes", nthSlashCompletionDescription(testSlashRegistry(), "/cl", 0).?);
@@ -2351,7 +2392,7 @@ test "app argument completions route each command to its own group" {
         .{ .full = "/launch scout", .description = "haiku 4-5", .select_description = true },
     };
     var registry: SlashRegistry = .{};
-    registry.argument_groups = .{ &mcp, &launch };
+    registry.argument_groups = .{ &mcp, &launch, &.{} };
 
     try std.testing.expectEqual(@as(usize, 2), slashCompletionCount(registry, "/launch "));
     try std.testing.expectEqualStrings("main", nthSlashCompletionLabel(registry, "/launch ", 0).?);

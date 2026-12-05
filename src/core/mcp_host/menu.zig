@@ -79,8 +79,10 @@ pub fn choices(row: Row, out: *[max_choices]Choice) []const Choice {
         out[n] = .reject;
         n += 1;
     }
-    out[n] = .remove;
-    n += 1;
+    if (s.source != .mod) {
+        out[n] = .remove;
+        n += 1;
+    }
     return out[0..n];
 }
 
@@ -191,7 +193,7 @@ pub fn serverLayout(row: Row, tools: Tools, filter: []const u8, window: usize) L
     return .{
         // http or runs, file, status, protocol when known, and error when
         // there is one; then a blank.
-        .lead = 3 + @as(usize, @intFromBool(row.status.version != null)) + @intFromBool(showsError(row)) + 1,
+        .lead = 3 + @as(usize, @intFromBool(row.status.version != null)) + @intFromBool(row.status.dropped.total() > 0) + @intFromBool(showsError(row)) + 1,
         .choices = choices(row, &buf).len,
         // A blank, then the heading or the reason there are no tools.
         .gap = 2,
@@ -211,6 +213,10 @@ pub const State = struct {
     /// tools), and the first line shown.
     cursor: usize = 0,
     top: usize = 0,
+    /// The lines a server's screen shows below its title: `server_window`,
+    /// or fewer when the terminal is short. A move keeps the selection in
+    /// view in these lines, as the panel draws them.
+    window: usize = server_window,
     confirm: ?Choice = null,
     /// On a question asked on its row: "no" is chosen instead of "yes".
     answer_no: bool = false,
@@ -277,7 +283,7 @@ pub const View = struct {
 /// The lines a server's screen has below its title: the inline panel's 13
 /// rows less the title. That fits `http`, `file`, `status`, a blank, two
 /// choices, a blank, and a waiting sign-in's heading with four rows of
-/// address. A shorter panel moves its own view to keep the selection.
+/// address. A shorter panel shows fewer, its `State.window`.
 pub const server_window: usize = 12;
 
 /// What `s` shows of `rows` with `filter` typed, the list's rows going into
@@ -302,7 +308,7 @@ pub fn viewOf(s: *const State, rows: []const Row, filter: []const u8, tools: Too
         std.sort.insertion(Row, buf[group_start..n], {}, byName);
     }
     var v: View = .{ .rows = buf[0..n], .attention_start = if (attention_start < n) attention_start else null, .open = open_row };
-    if (open_row) |r| v.layout = serverLayout(r, tools, filter, server_window);
+    if (open_row) |r| v.layout = serverLayout(r, tools, filter, s.window);
     return v;
 }
 
@@ -366,6 +372,9 @@ pub fn press(s: *State, view: View, key: Key) Effect {
         .server => {
             const r = view.open orelse return settle(s, view);
             const l = view.layout;
+            // A move starts from the lines the panel draws, which differ
+            // from `top` after the terminal shrinks.
+            if (key == .up or key == .down) keepVisible(s, l);
             switch (key) {
                 .up => s.cursor -|= 1,
                 .down => if (s.cursor + 1 < l.selectable()) {
@@ -649,6 +658,7 @@ test "the status line keeps names inert and never ends inside a character" {
 
 fn testRow(name: []const u8, state: runtime.State, extra: struct {
     source: @FieldType(runtime.Status, "source") = .profile,
+    mod_name: ?[]const u8 = null,
     transport: @FieldType(runtime.Status, "transport") = .http,
     needs_login: bool = false,
     signed_in: bool = false,
@@ -656,6 +666,7 @@ fn testRow(name: []const u8, state: runtime.State, extra: struct {
     return .{ .status = .{
         .name = name,
         .source = extra.source,
+        .mod_name = extra.mod_name,
         .transport = extra.transport,
         .state = state,
         .needs_login = extra.needs_login,
@@ -676,6 +687,9 @@ test "a server's choices start with its next step and end with Remove" {
     try testing.expectEqualSlices(Choice, &.{ .approve, .remove }, choiceList(testRow("a", .rejected, .{ .source = .workspace }), &b));
     try testing.expectEqualSlices(Choice, &.{ .reject, .remove }, choiceList(testRow("a", .idle, .{ .source = .workspace, .transport = .stdio }), &b));
     try testing.expectEqualSlices(Choice, &.{ .login, .logout, .reject, .remove }, choiceList(testRow("a", .retrying, .{ .source = .workspace, .needs_login = true, .signed_in = true }), &b));
+    try testing.expectEqualSlices(Choice, &.{}, choiceList(testRow("a", .idle, .{ .source = .mod, .mod_name = "alpha", .transport = .stdio }), &b));
+    try testing.expectEqualSlices(Choice, &.{.login}, choiceList(testRow("a", .failed, .{ .source = .mod, .mod_name = "alpha", .needs_login = true }), &b));
+    try testing.expectEqualSlices(Choice, &.{.logout}, choiceList(testRow("a", .ready, .{ .source = .mod, .mod_name = "alpha", .signed_in = true }), &b));
     try testing.expect(Choice.remove.asks() and Choice.approve.asks() and Choice.reject.asks());
     try testing.expect(!Choice.login.asks() and !Choice.logout.asks());
 }
@@ -834,6 +848,41 @@ test "the selection moves on from the choices through the tools, and the screen 
     try testing.expectEqual(layout.lines() - layout.shown(), s.top);
     for (0..40) |_| _ = press(&s, view, .up);
     try testing.expectEqual(@as(usize, 0), s.top);
+}
+
+test "a move on a short panel starts from the lines it draws" {
+    var tools: [30]Tool = undefined;
+    for (&tools) |*t| t.* = .{ .name = "t", .description = "" };
+    const rows = [_]Row{testRow("github", .ready, .{ .signed_in = true })};
+    var s: State = .{ .active = true, .screen = .server };
+    s.select("github");
+    const all: Tools = .{ .ready = &tools };
+    // On the full panel the fifth item is on line 10, and line 0 is on top.
+    for (0..4) |_| _ = press(&s, viewOf(&s, &rows, "", all, &.{}), .down);
+    try testing.expectEqual(@as(usize, 10), viewOf(&s, &rows, "", all, &.{}).layout.line(s.cursor));
+    try testing.expectEqual(@as(usize, 0), s.top);
+    // A short terminal draws 6 lines: lines 6 to 10, then the count below.
+    s.window = 6;
+    // ↑ selects line 9, which is drawn already, so the lines stay.
+    _ = press(&s, viewOf(&s, &rows, "", all, &.{}), .up);
+    try testing.expectEqual(@as(usize, 3), s.cursor);
+    try testing.expectEqual(@as(usize, 6), s.top);
+    _ = settle(&s, viewOf(&s, &rows, "", all, &.{}));
+    try testing.expectEqual(@as(usize, 6), s.top);
+    _ = press(&s, viewOf(&s, &rows, "", all, &.{}), .down);
+    try testing.expectEqual(@as(usize, 6), s.top);
+
+    // Four tools fill the full panel's 12 lines; on 6 lines, the last tool
+    // keeps lines 7 to 11 on screen through a refresh and a move.
+    const few: Tools = .{ .ready = tools[0..4] };
+    var f: State = .{ .active = true, .screen = .server, .window = 6 };
+    f.select("github");
+    for (0..5) |_| _ = press(&f, viewOf(&f, &rows, "", few, &.{}), .down);
+    try testing.expectEqual(@as(usize, 7), f.top);
+    _ = settle(&f, viewOf(&f, &rows, "", few, &.{}));
+    try testing.expectEqual(@as(usize, 7), f.top);
+    _ = press(&f, viewOf(&f, &rows, "", few, &.{}), .up);
+    try testing.expectEqual(@as(usize, 7), f.top);
 }
 
 test "typing on a server's screen narrows its tools; the list keeps its own filter" {

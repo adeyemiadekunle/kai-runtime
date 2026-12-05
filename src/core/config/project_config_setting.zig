@@ -1,6 +1,6 @@
 //! Whether fx uses what a repository commits: its `.fx.json`, the profiles in
 //! `.fx/agents/`, the skills in its skill folders, the servers in `.mcp.json`,
-//! and project instructions such as AGENTS.md. On by default.
+//! workspace hook files, and project instructions such as AGENTS.md. On by default.
 //!
 //! A host that runs fx on a repository it does not trust, such as a coding
 //! sandbox, turns it off with `"project_config": false` at the top of the

@@ -98,6 +98,8 @@
 //! `Admission.refusal` says why a capture was refused; nothing is deleted
 //! beyond whole inactive sessions.
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
+const collections = @import("../shared/collections.zig");
 const io_mod = @import("../shared/io.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const safe_git = @import("../shell_command/safe_git.zig");
@@ -634,7 +636,7 @@ const Candidate = struct {
 /// Every session with captures, but `current_key`'s, with its refs. A store
 /// whose refs cannot be listed offers none, and the trace names it.
 fn inventory(arena: Allocator, ready: safe_git.StoreReady, stores: []const []const u8, current_key: []const u8, limits: safe_git.Limits) Allocator.Error![]Candidate {
-    var by_key: std.array_hash_map.String(Candidate) = .empty;
+    var by_key: collections.StringArrayMap(Candidate) = .empty;
     for (stores, 0..) |store, index| {
         const listing = switch (try capture_store.storeOutput(arena, ready, try capture_store.refStore(arena, store), .list_refs, limits)) {
             .ok => |stdout| stdout,
@@ -1127,10 +1129,10 @@ const JournalLine = struct {
 /// never followed. A journal over `max_journal_bytes` is rotated first, so
 /// it never grows without a bound.
 fn appendJournal(arena: Allocator, io: std.Io, path: []const u8, entry: JournalLine) !void {
-    const head = try arena.print("{{\"v\":1,\"phase\":\"{s}\",\"at_ms\":{d},\"session_key\":\"{s}\",\"reason\":\"{s}\",\"refs\":{d}", .{ @tagName(entry.phase), entry.at_ms, entry.key, @tagName(entry.reason), entry.refs });
+    const head = try fmt_rt.allocPrint(arena, "{{\"v\":1,\"phase\":\"{s}\",\"at_ms\":{d},\"session_key\":\"{s}\",\"reason\":\"{s}\",\"refs\":{d}", .{ @tagName(entry.phase), entry.at_ms, entry.key, @tagName(entry.reason), entry.refs });
     const line = switch (entry.phase) {
-        .intent => try arena.print("{s}}}\n", .{head}),
-        .done => try arena.print("{s},\"kept\":{d},\"failed\":{d}}}\n", .{ head, entry.kept, entry.failed }),
+        .intent => try fmt_rt.allocPrint(arena, "{s}}}\n", .{head}),
+        .done => try fmt_rt.allocPrint(arena, "{s},\"kept\":{d},\"failed\":{d}}}\n", .{ head, entry.kept, entry.failed }),
     };
     // An exclusive create never follows a symlink, so only a regular file
     // with one link is opened for the append.
@@ -1141,7 +1143,7 @@ fn appendJournal(arena: Allocator, io: std.Io, path: []const u8, entry: JournalL
     defer file.close(io);
     var end = (try file.stat(io)).size;
     if (end > max_journal_bytes) {
-        const rotated = try arena.print("{s}.1", .{path});
+        const rotated = try fmt_rt.allocPrint(arena, "{s}.1", .{path});
         // A failed rename only means the journal keeps growing a while longer.
         const renamed: bool = blk: {
             std.Io.Dir.renameAbsolute(path, rotated, io) catch |err| {
@@ -1418,6 +1420,13 @@ test "capture retention: a cancel that lands in a helper still reaches maintenan
     for ([_]CancelInHelper.Helper{ .refresh, .count_loose, .measure, .read_usage }) |helper| {
         var task: CancelInHelper = .{ .profile = &profile, .store = store };
         var future = try io.concurrent(CancelInHelper.run, .{ &task, helper });
+        // The task borrows `task`: a test that fails before its cancel leaves
+        // nothing running against it. It waits for `go`, so releasing that
+        // first is what lets the cancel finish.
+        errdefer {
+            task.go.store(true, .release);
+            future.cancel(io);
+        }
         const releaser = try std.Thread.spawn(.{}, CancelInHelper.release, .{&task});
         const began = io_mod.milliTimestamp();
         // As `turn_capture.finishMaintenance` cancels one past its grace.
@@ -1450,6 +1459,10 @@ test "capture retention reads back every ref line and usage it accepts on fuzzed
             " ",
         }) ++ @import("fuzz_corpus").capture_retention_parse.*),
     });
+}
+
+test "every saved input of the capture_retention_parse fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").capture_retention_parse);
 }
 
 /// The clock `fuzzParse` reads usage against.
