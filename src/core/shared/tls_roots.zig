@@ -12,9 +12,6 @@ const Bundle = std.crypto.Certificate.Bundle;
 const base64_decode = @import("base64_decode.zig");
 const cert_der_check = @import("cert_der_check.zig");
 
-/// The host environment variable for the absolute CA file.
-pub const cert_file_env = "SSL_CERT_FILE";
-
 /// What `load` returns: a system-store error, or the file error.
 pub const LoadError = Bundle.RescanError || error{SslCertFileUnusable};
 
@@ -33,7 +30,7 @@ pub const Scan = *const fn (*Bundle, std.mem.Allocator, std.Io, std.Io.Timestamp
 /// Fills `bundle`, which the caller owns and frees, with the roots for one
 /// connection.
 pub fn load(gpa: std.mem.Allocator, io: std.Io, now: std.Io.Timestamp, bundle: *Bundle) LoadError!void {
-    try loadFrom(gpa, io, now, bundle, io_mod.getenv(cert_file_env), Bundle.rescan);
+    try loadFrom(gpa, io, now, bundle, io_mod.getenv("SSL_CERT_FILE"), Bundle.rescan);
     try addDirectories(gpa, io, now, bundle, io_mod.getenv("SSL_CERT_DIR"));
 }
 
@@ -570,7 +567,7 @@ test "an MCP request cancelled while it reads SSL_CERT_FILE leaves no roots erro
     defer std.testing.allocator.free(path);
     var env = std.process.Environ.Map.init(std.testing.allocator);
     defer env.deinit();
-    try env.put(cert_file_env, path);
+    try env.put("SSL_CERT_FILE", path);
     io_mod.setEnvironMap(&env);
     defer io_mod.resetEnvironForTest();
 

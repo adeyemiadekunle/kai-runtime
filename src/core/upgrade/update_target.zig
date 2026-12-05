@@ -40,6 +40,7 @@ pub const CurrentBuild = struct {
     build: u32 = 0,
 
     pub fn writeVersionLabel(self: CurrentBuild, out: []u8) ![]const u8 {
+        // The package verifier compares this label to the published version verbatim.
         if (self.release.len > 0) return std.mem.print(out, "{s}", .{self.release});
         if (self.channel != .dev) return std.mem.print(out, "{s}", .{self.version});
         if (displayRevision(self.revision)) |rev| {
@@ -273,17 +274,18 @@ test "CurrentBuild.writeVersionLabel formats stable and dev labels" {
     try std.testing.expectError(error.NoSpaceLeft, stable.writeVersionLabel(&tiny));
 }
 
-test "CurrentBuild.writeVersionLabel shows a Kai runtime release in place of the version" {
+test "CurrentBuild.writeVersionLabel reports the exact Kai package version on both channels" {
     var buf: [max_version_label_bytes]u8 = undefined;
 
     const stable: CurrentBuild = .{ .channel = .stable, .version = "0.0.18", .revision = "4259a031d3ac", .release = "0.0.18-kai.1" };
     try std.testing.expectEqualStrings("0.0.18-kai.1", try stable.writeVersionLabel(&buf));
 
-    const dev: CurrentBuild = .{ .channel = .dev, .version = "0.0.18", .revision = "4259a031d3ac", .release = "0.0.18-kai.1" };
-    try std.testing.expectEqualStrings("0.0.18-kai.1-4259a03 (dev)", try dev.writeVersionLabel(&buf));
+    const dev: CurrentBuild = .{ .channel = .dev, .version = "0.0.18", .revision = "4259a031d3ac", .release = "0.0.18-kai.1-dev.4259a03" };
+    try std.testing.expectEqualStrings("0.0.18-kai.1-dev.4259a03", try dev.writeVersionLabel(&buf));
 
-    const longest: CurrentBuild = .{ .channel = .dev, .version = "0.0.18", .revision = "4259a031d3ac", .release = "0.0.18-kai.123456789012345678" };
-    try std.testing.expectEqualStrings("0.0.18-kai.123456789012345678-4259a03 (dev)", try longest.writeVersionLabel(&buf));
+    const longest: CurrentBuild = .{ .channel = .dev, .version = "0.0.18", .revision = "4259a031d3ac", .release = "0.0.18-kai.123456789012345678-dev.4259a03.123456" };
+    try std.testing.expectEqual(max_version_bytes, longest.release.len);
+    try std.testing.expectEqualStrings("0.0.18-kai.123456789012345678-dev.4259a03.123456", try longest.writeVersionLabel(&buf));
 }
 
 test "channel parsing accepts only stable and dev" {

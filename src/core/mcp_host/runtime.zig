@@ -4930,7 +4930,7 @@ test "a server whose trusted roots did not load says why in the words fx uses fo
     var buf: [512]u8 = undefined;
     var w: std.Io.Writer = .fixed(&buf);
     try writeFailure(&w, "SslCertFileUnusable", null, null, null);
-    try testing.expectEqualStrings("SSL_CERT_FILE is set but could not be read or has no certificate", w.buffered());
+    try testing.expectEqualStrings("SSL_CERT_FILE is set but could not be read or has no certificate (use an absolute path)", w.buffered());
     w = .fixed(&buf);
     try writeFailure(&w, "CertificateBundleLoadFailure", null, null, null);
     try testing.expectEqualStrings("couldn't load trusted certificates", w.buffered());

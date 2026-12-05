@@ -2287,7 +2287,7 @@ test "a cancel while an upgrade loads its trusted roots is an upgrade cancel" {
     try std.testing.expectEqual(@as(c_int, 0), fifo_c.mkfifo(cert_file.ptr, 0o600));
     var env = std.process.Environ.Map.init(alloc);
     defer env.deinit();
-    try env.put(tls_roots.cert_file_env, cert_file);
+    try env.put("SSL_CERT_FILE", cert_file);
     io_mod.setEnvironMap(&env);
     defer io_mod.resetEnvironForTest();
     var client: std.http.Client = .{ .allocator = alloc, .io = io };

@@ -264,3 +264,7 @@ The failures at `4d2e372ab` came from four integration gaps: the shared CA-file 
 Local macOS arm64 verification with Zig 0.17.1: CLI build and focused Zig tests passed; the rebuilt CLI also passed 11 loopback TLS cases. The four direct-write audit cases, the three-shard manifest check, 118 Python corpus and sharding tests, SDK consumer type checks, and the native correlation-ID smoke test passed.
 
 No live provider call or publish was made. Linux and macOS CI must pass on the repaired PR head before staging promotion.
+
+At `fd6a0b6e0`, hosted checks found two stale test expectations and a CLI-shape mismatch. The release test now verifies the exact packaged prerelease version, preserving the publisher's version check and the revision suffix for unpackaged development builds. The MCP test expects the shared diagnostic with absolute-path guidance. The TLS loader reads `SSL_CERT_FILE` in the same literal form as `SSL_CERT_DIR`, so the CLI registry still checks it. No trust behavior changed (R5.1, R7.4, R7.6).
+
+On macOS arm64 with Zig 0.17.1, 57 focused ReleaseSafe tests, 11 loopback TLS tests, and 221 Python checks passed. The built CLI and ACP initialization both reported the exact test prerelease `0.0.19-kai.1-dev.ci`. No real model call or publishing ran. Hosted checks remain required for the repaired head.
