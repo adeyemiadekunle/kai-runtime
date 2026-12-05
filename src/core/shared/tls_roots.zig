@@ -476,7 +476,7 @@ test "trust directories ignore relative paths and add certificates from absolute
     try tmp.dir.writeFile(io, .{ .sub_path = "sandbox-ca.pem", .data = test_ca_pem });
     const dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
     defer alloc.free(dir);
-    const paths = try std.fmt.allocPrint(alloc, "relative:{s}:/no/such/dir", .{dir});
+    const paths = try std.mem.concat(alloc, u8, &.{ "relative:", dir, ":/no/such/dir" });
     defer alloc.free(paths);
     var bundle: Bundle = .empty;
     defer bundle.deinit(alloc);
