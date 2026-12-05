@@ -11,6 +11,7 @@ Changes on the Kai runtime fork (adeyemiadekunle/kai-runtime) since the fx 0.0.1
 - The updated journal writes output-limit outcomes as version 6 and still reads earlier Kai version-5 outcomes. Upstream crash-resume records use version 5; output-limited checkpoints retain version 5 in their separate format.
 - Reconciled the CA-file setup for the upgrade cancellation test, registered two fork test modules, and updated the ACP approval fixtures to name their child profiles explicitly. Fixed the SDK's turn-event type declaration so TypeScript can read it with `correlationId` intact. Certificate verification and permission checks are unchanged.
 - Keep the exact package version in `fx --version` for stable releases and development prereleases. Retain the shared absolute-path TLS diagnostic and the `SSL_CERT_FILE` CLI check.
+- Make private CLI and SDK packaging resolve the requested directories independently of `CDPATH`.
 
 ### New Features
 

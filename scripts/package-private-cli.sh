@@ -22,7 +22,7 @@ publish=${3:-}
 scope=${LIBFX_SCOPE:-@kunemi-group}
 name=${LIBFX_NAME:-kai}
 registry=${LIBFX_REGISTRY:-https://npm.pkg.github.com}
-root=$(cd "$(dirname "$0")/.." && pwd)
+root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 commit=${LIBFX_SOURCE_COMMIT:-$(git -C "$root" rev-parse HEAD)}
 
 if [[ ! "$LIBFX_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+-kai\.[0-9]+(-dev\.[0-9A-Za-z.-]+)?$ ]]; then
@@ -74,7 +74,7 @@ pack_cli_package() {
 }
 
 mkdir -p "$out"
-out=$(cd "$out" && pwd)
+out=$(CDPATH= cd -- "$out" && pwd)
 rm -rf "$out/cli"
 mkdir -p "$out/cli"
 : > "$out/cli/fx.sha256"
