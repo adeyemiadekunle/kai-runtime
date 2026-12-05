@@ -10,12 +10,14 @@ Zig compiles a file's tests only when it reads the file, and in a filtered
 build the tests that reached a file may be filtered out. So
 src/unit_test_files.zig imports every file with named tests, and src/main.zig
 imports it from an unnamed test, which every shard keeps. CI writes that file
-with `imports` before each shard builds, so a new test file needs no update to
-the copy in git; the full `zig build test` reaches every file without it.
-`check` fails when the copy names a file that is gone, which breaks every
-test build, or a file without named tests, or imports anything outside its
-list, since the module boundary checks skip this file. Files whose tests run
-in another build are listed in OUTSIDE_FX_TESTS.
+with `imports` before each shard builds. `check` fails when the copy in git
+leaves out a file with named tests, which a filtered local run would skip,
+names a file that is gone, which breaks every test build, or a file without
+named tests, or imports anything outside its list, since the module boundary
+checks skip this file. Files whose tests run
+in another build are listed in OUTSIDE_FX_TESTS. `check` also fails on a byte
+in src/ that Python's str.splitlines() takes as a line break and Zig does
+not, such as U+2028.
 
 The script groups the test files by folder, gives each group the filter of its
 path, and keeps groups whose filters can match each other's test names in the
@@ -36,6 +38,9 @@ import pathlib
 import re
 import sys
 from collections import defaultdict
+
+from scripts import zig_facts, zig_text
+from scripts.zig_imports import WHITESPACE, display, string_value
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 SRC = REPO_ROOT / "src"
@@ -94,30 +99,120 @@ OUTSIDE_FX_TESTS = {
     "core/session_manager/session": "zig build test-session-manager",
     "core/session_manager/storage": "zig build test-session-manager",
     "core/session_manager/storage_fault": "zig build test-session-manager (hooks)",
+    "core/session_manager/testing_allocator": "zig build test-session-manager",
+    "core/session_manager/testing_corpus": "zig build test-session-manager",
     "core/session_manager/trace": "zig build test-session-manager (hooks)",
     "fuzz_seed": "its own module in zig build test",
     "core/flight_recorder/lab": "zig build test-flight-recorder-lab",
     "core/flight_recorder/lab_script": "zig build test-flight-recorder-lab",
 }
 
-# A named test: `test "description"` or `test identifier`.
-_NAMED_TEST = re.compile(r'^\s*test\s+(?:"((?:[^"\\]|\\.)*)"|([A-Za-z_][A-Za-z0-9_]*))', re.MULTILINE)
+# A named test: `test "description"` or `test identifier`, at a line's start
+# after spaces or tabs. A description that is not closed on its line names no
+# test, and the indent before `test` stays on its line: one that crossed lines
+# would rescan every blank line after each line start, which is quadratic. The
+# pattern starts with the line feed before the line, so the regex engine jumps
+# from line feed to line feed; with `^` in its place it tries every byte, which
+# is three times slower. The first line of a file reads as every other line
+# does, through a line feed put in front of the file.
+_NAMED_TEST = re.compile(rf'\n[ \t]*test{WHITESPACE}+(?:"((?:[^"\\\n]|\\.)*)"|([A-Za-z_][A-Za-z0-9_]*))')
+# What the pattern reads first after its line feed. A file that starts with
+# none of them holds no test on its first line, so it is searched as it is,
+# without a copy of its text.
+_TEST_LINE_STARTS = (" ", "\t", "t")
 
 
 def _named_tests(path: pathlib.Path) -> list[str]:
-    text = path.read_text(encoding="utf-8", errors="replace")
-    return [described or identifier for described, identifier in _NAMED_TEST.findall(text)]
+    return _named_tests_in(zig_text.read(path))
 
 
-def test_names(src: pathlib.Path = SRC) -> dict[str, list[str]]:
+def _named_tests_in(text: str) -> list[str]:
+    """The name of each named test in Zig source `text`, as Zig names the
+    test: a description with its escapes decoded (`zig_imports.string_value`),
+    which may be empty, or an identifier. The name is what a shard's filter
+    matches, so `problems` checks the one Zig compiles."""
+    searched = "\n" + text if text[:1] in _TEST_LINE_STARTS else text
+    # A description without a backslash holds no escape, so it is its own text.
+    return [string_value(described) if "\\" in described else described or identifier for described, identifier in _NAMED_TEST.findall(searched)]
+
+
+# The characters that Python's str.splitlines() takes as a line break and Zig
+# accepts in a comment or a string. Every script here reads src/ through
+# scripts/zig_text.py, which cuts lines only at a line feed; `check` keeps
+# these out of src/ too, so a reader that used str.splitlines() or read_text()
+# would still number its lines as Zig does. Zig itself rejects the others that
+# str.splitlines() breaks at, a vertical tab, a form feed, and \x1c to \x1e,
+# anywhere, and a carriage return in a comment or a string.
+_NOT_ZIG_LINE_BREAKS = {
+    "\u0085": "a next line character (U+0085)",
+    "\u2028": "a line separator (U+2028)",
+    "\u2029": "a paragraph separator (U+2029)",
+}
+# Zig also takes a carriage return between tokens as white space, where
+# read_text() would make it a line feed.
+_LONE_CARRIAGE_RETURN = re.compile(r"\r(?!\n)")
+
+
+def _line_breaks(shown: str, text: str) -> list[str]:
+    """Names each place in the file `shown`, whose text is `text`, that holds
+    a character Python takes as a line break and Zig does not, by its line as
+    Zig counts lines."""
+    places = []
+    # The three characters are beyond ASCII, so most files need no search
+    # for them; a carriage return needs one fast search in each file.
+    if not text.isascii():
+        places += [(at, name) for needle, name in _NOT_ZIG_LINE_BREAKS.items() if needle in text for at in _offsets(text, needle)]
+    if "\r" in text:
+        places += [(match.start(), "a carriage return that no line feed follows") for match in _LONE_CARRIAGE_RETURN.finditer(text)]
+    found = []
+    line, counted = 1, 0
+    # Each line is counted from the place before, so many places in one file
+    # cost one pass over it.
+    for at, name in sorted(places):
+        line += text.count("\n", counted, at)
+        counted = at
+        found.append(
+            f"{shown}:{line}: holds {name}, which Python takes as a line break and Zig does not, "
+            "so a reader of src/ that used str.splitlines() or read_text() would misnumber the lines after it; remove it"
+        )
+    return found
+
+
+def _offsets(text: str, needle: str) -> list[int]:
+    """Each place `needle` starts in `text`."""
+    places = []
+    at = text.find(needle)
+    while at != -1:
+        places.append(at)
+        at = text.find(needle, at + 1)
+    return places
+
+
+def _file_tests(path: pathlib.Path, shown: str, line_breaks: list[str] | None) -> list[str]:
+    """The named tests of the file `path`, read once; with `line_breaks`, it
+    also adds the file's places that Python and Zig count as lines unlike.
+    Its own function, so the text does not outlive the file."""
+    text = zig_text.read(path)
+    if line_breaks is not None:
+        line_breaks += _line_breaks(shown, text)
+    return _named_tests_in(text)
+
+
+def test_names(src: pathlib.Path = SRC, line_breaks: list[str] | None = None) -> dict[str, list[str]]:
     """Maps each file with named tests in fx's own test binary, as its path
-    from src/ without `.zig`, to its test descriptions."""
+    from src/ without `.zig`, to its test descriptions. With `line_breaks`, it
+    also adds to that list each place in any .zig file of src/ that holds a
+    character Python takes as a line break and Zig does not, in the same one
+    read of each file."""
     names = {}
     for path in sorted(src.rglob("*.zig")):
         namespace = path.relative_to(src).with_suffix("").as_posix()
+        shown = f"src/{path.relative_to(src).as_posix()}"
         if namespace in OUTSIDE_FX_TESTS:
+            if line_breaks is not None:
+                line_breaks += _line_breaks(shown, zig_text.read(path))
             continue
-        found = _named_tests(path)
+        found = _file_tests(path, shown, line_breaks)
         if found:
             names[namespace] = found
     return names
@@ -197,12 +292,13 @@ def problems(files: dict[str, int], count: int, names: dict[str, list[str]] | No
     shard with no tests. Without `names`, it checks each file's test name
     prefix only."""
     shard_filters = [[filter_of(g) for g in shard] for shard in plan(files, count)]
+    non_empty = [(i, shard) for i, shard in enumerate(shard_filters) if shard]
     found = []
     for namespace in files:
         prefix = test_name_prefix(namespace)
         for description in (names or {}).get(namespace, [""]):
             name = prefix + description
-            selecting = [i for i, shard in enumerate(shard_filters) if any(f in name for f in shard)]
+            selecting = [i for i, shard in non_empty if any(f in name for f in shard)]
             if len(selecting) != 1:
                 found.append(f"src/{namespace}.zig: test {name!r} is selected by shards {selecting}")
     for index, shard in enumerate(shard_filters):
@@ -238,18 +334,20 @@ _ALLOWED_LINE = re.compile(r'^(?://!.*|test \{|\}|    _ = @import\("[^"]+"\);)?$
 
 def imports_problems(src: pathlib.Path = SRC, files: dict[str, int] | None = None) -> list[str]:
     """Lists what is wrong with src/unit_test_files.zig: an import that is not
-    one of its list lines, or a listed file that is gone or has no named tests.
+    one of its list lines, a file with named tests that it leaves out, or a
+    listed file that is gone or has no named tests.
     The module boundary checks skip this file, so it may import only files
     with tests of their own. `files` is `test_files(src)` when the caller has
     it already."""
     path = src / IMPORTS_FILE
     if not path.is_file():
         return [f"src/{IMPORTS_FILE} is missing"]
-    text = path.read_text(encoding="utf-8")
+    # The file keeps its bytes, so a line that is not UTF-8 is named, not a crash.
+    text = zig_text.read(path)
     fix = f"run python3 -m scripts.unit_test_shards imports > src/{IMPORTS_FILE}"
     listed = _IMPORT_LINE.findall(text)
     found = []
-    bad_lines = [number for number, line in enumerate(text.splitlines(), 1) if not _ALLOWED_LINE.match(line)]
+    bad_lines = [number for number, line in enumerate(zig_text.lines(text), 1) if not _ALLOWED_LINE.match(line)]
     if bad_lines or len(_ANY_IMPORT.findall(text)) != len(listed):
         where = f" (line {bad_lines[0]})" if bad_lines else ""
         found.append(f"src/{IMPORTS_FILE} has an import or a line outside its list{where}: {fix}")
@@ -259,10 +357,12 @@ def imports_problems(src: pathlib.Path = SRC, files: dict[str, int] | None = Non
             found.append(f"src/{IMPORTS_FILE} imports src/{name}, which is gone: {fix}")
         elif name not in test_paths:
             found.append(f"src/{IMPORTS_FILE} imports src/{name}, which has no named tests: {fix}")
+    # A filtered local `zig build test-fx` compiles only the files this list
+    # reaches, so a file it leaves out has tests that run in CI alone.
+    left_out = sorted(test_paths - set(listed))
+    if left_out:
+        found.append(f"src/{IMPORTS_FILE} leaves out {len(left_out)} file(s) with named tests, such as src/{left_out[0]}: {fix}")
     return found
-
-
-_ZIG_IMPORT = re.compile(r'@import\("([^"]+\.zig)"\)')
 
 
 # A string on one line, which a comment marker may sit inside, or a Zig `//`
@@ -294,23 +394,36 @@ def _reachable_zig_files(src: pathlib.Path, root_rel: str) -> set[str]:
     if not root_path.is_file():
         return set()
     src_resolved = src.resolve()
-    seen: set[pathlib.Path] = set()
-    queue = [root_path]
+    seen: set[pathlib.Path] = {root_path}
+    level = [root_path]
     reachable: set[str] = set()
-    while queue:
-        current = queue.pop()
-        if current in seen or not current.is_file():
-            continue
-        seen.add(current)
-        try:
-            reachable.add(current.relative_to(src_resolved).as_posix())
-        except ValueError:
-            continue
-        code = _without_comments(current.read_text(encoding="utf-8", errors="replace"), _ZIG_COMMENT)
-        for rel in _ZIG_IMPORT.findall(code):
-            target = (current.parent / rel).resolve()
-            if target not in seen and target.is_file():
-                queue.append(target)
+    # Breadth first, one level of files in each run of Zig's parser, so
+    # space, comments, and zig fmt's trailing comma inside the call never
+    # hide an import.
+    while level:
+        facts = zig_facts.read(src_resolved, [str(path) for path in level])
+        following = []
+        for current in level:
+            try:
+                reachable.add(current.relative_to(src_resolved).as_posix())
+            except ValueError:
+                continue
+            # A file Zig cannot parse imports nothing it can follow; the
+            # build reports it.
+            for _, rel in facts[str(current)].imports:
+                if not rel.endswith(".zig"):
+                    continue
+                try:
+                    target = (current.parent / rel).resolve()
+                    found = target not in seen and target.is_file()
+                except (OSError, RuntimeError, ValueError):
+                    # A path with a NUL or a lone surrogate names no file, and
+                    # Zig rejects it too; a link loop leads to none.
+                    continue
+                if found:
+                    seen.add(target)
+                    following.append(target)
+        level = following
     return reachable
 
 
@@ -323,7 +436,7 @@ def outside_problems(
 ) -> list[str]:
     """Proves every OUTSIDE_FX_TESTS entry names a real build that CI shard 0's
     `zig build test` runs and that reaches that file."""
-    build_text = BUILD_ZIG.read_text(encoding="utf-8") if build_zig_text is None else build_zig_text
+    build_text = zig_text.read(BUILD_ZIG) if build_zig_text is None else build_zig_text
     ci_text = CI_YML.read_text(encoding="utf-8") if ci_yml_text is None else ci_yml_text
     normalized_build = " ".join(_without_comments(build_text, _ZIG_COMMENT).split())
     ci_text = _without_comments(ci_text, _YAML_COMMENT)
@@ -369,11 +482,27 @@ def outside_problems(
     return found
 
 
+MAX_SHARD_DIGITS = 4
+MAX_SHARD_ERROR_PREVIEW = 40
+
+
+def error_preview(text: str) -> str:
+    """Truncate long raw CLI input for error messages."""
+    if len(text) <= MAX_SHARD_ERROR_PREVIEW:
+        return text
+    return f"{text[:MAX_SHARD_ERROR_PREVIEW - 3]}..."
+
+
 def usage_error(argv: list[str]) -> str | None:
     """Why the shard index or count in `argv` is not usable, if it is not."""
     numbers = argv[2:]
     if not all(re.fullmatch(r"-?[0-9]+", value) for value in numbers):
-        return f"the shard index and count must be whole numbers, not {' '.join(numbers)}"
+        return f"the shard index and count must be whole numbers, not {error_preview(' '.join(numbers))}"
+    if any(len(value.removeprefix("-")) > MAX_SHARD_DIGITS for value in numbers):
+        return (
+            f"the shard index and count must be at most {MAX_SHARD_DIGITS} digits, "
+            f"not {error_preview(' '.join(numbers))}"
+        )
     count = int(numbers[-1])
     if count < 1:
         return "the shard count must be at least 1"
@@ -386,7 +515,7 @@ def main(argv: list[str]) -> int:
     if (len(argv) == 4 and argv[1] == "filters") or (len(argv) == 3 and argv[1] == "check"):
         problem = usage_error(argv)
         if problem is not None:
-            print(f"error: {problem}", file=sys.stderr)
+            print(f"error: {display(problem)}", file=sys.stderr)
             print(__doc__, file=sys.stderr)
             return 2
     return run(argv)
@@ -398,11 +527,18 @@ def run(argv: list[str]) -> int:
             print(f"-Dtest-filter={value}")
         return 0
     if len(argv) == 3 and argv[1] == "check":
-        names = test_names()
+        line_breaks: list[str] = []
+        names = test_names(SRC, line_breaks)
         files = {namespace: len(found) for namespace, found in names.items()}
-        found = imports_problems(SRC, files) + outside_problems() + problems(files, int(argv[2]), names)
+        try:
+            outside = outside_problems()
+        except zig_facts.FactsError as error:
+            print(f"error: {display(str(error))}", file=sys.stderr)
+            return 2
+        found = line_breaks + imports_problems(SRC, files) + outside + problems(files, int(argv[2]), names)
+        # A problem names paths and imports from the repository.
         for line in found:
-            print(line, file=sys.stderr)
+            print(display(line), file=sys.stderr)
         return 1 if found else 0
     if len(argv) == 2 and argv[1] == "imports":
         sys.stdout.write(imports_text(test_files()))

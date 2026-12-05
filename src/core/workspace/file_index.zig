@@ -2064,7 +2064,7 @@ fn containsCandidate(candidates: []const Candidate, path: []const u8, kind: Cand
     return false;
 }
 
-fn runGitForFileIndexTest(alloc: Allocator, cwd: []const u8, argv: []const []const u8) !void {
+fn runGitForTest(alloc: Allocator, cwd: []const u8, argv: []const []const u8) !void {
     const result = try std.process.run(alloc, io_mod.getIo(), .{
         .argv = argv,
         .cwd = .{ .path = cwd },
@@ -3469,8 +3469,8 @@ test "production scope admits tracked untracked hidden and direct directory cand
 
     const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "root");
     defer alloc.free(root);
-    try runGitForFileIndexTest(alloc, root, &.{ "git", "init", "--quiet" });
-    try runGitForFileIndexTest(alloc, root, &.{ "git", "add", ".gitignore", "tracked.txt", ".hidden/tracked.txt" });
+    try runGitForTest(alloc, root, &.{ "git", "init", "--quiet" });
+    try runGitForTest(alloc, root, &.{ "git", "add", ".gitignore", "tracked.txt", ".hidden/tracked.txt" });
 
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
@@ -4252,6 +4252,10 @@ test "file index raw-list and Unicode query bytes remain bounded" {
             "truncated.txt\x00\xc3",
         }) ++ @import("fuzz_corpus").file_index.*),
     });
+}
+
+test "every saved input of the file_index fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").file_index);
 }
 
 fn fuzzRawListAndQuery(_: void, smith: *std.testing.Smith) !void {

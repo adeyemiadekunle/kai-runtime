@@ -1,4 +1,5 @@
 const std = @import("std");
+const fmt_rt = @import("../../core/shared/fmt_rt.zig");
 const result_store = @import("../../core/session/result_store.zig");
 const command_replay_store = @import("../../core/session/command_replay_store.zig");
 const session_child_store = @import("../../core/session/session_child_store.zig");
@@ -46,7 +47,7 @@ pub const Input = struct {
 };
 
 pub fn decode(ctx: tool_dispatch.DispatchContext, args_json: []const u8) tool_dispatch.DispatchError!tool_dispatch.DecodeResult {
-    var decoder: tool_args.ArgsDecoder = .{ .alloc = ctx.allocator, .tool = "read_tool_result" };
+    var decoder: tool_args.ArgsDecoder = .{ .alloc = ctx.allocator, .scratch = ctx.scratch_allocator, .tool = "read_tool_result" };
     var parsed = decoder.parse(args_json) catch |err| return .{ .failure = try decoder.takeFailure(err) };
     defer parsed.deinit();
     // The row reads the request the same way (read_tool_result_presentation.zig).
@@ -168,7 +169,7 @@ pub fn call(ctx: tool_dispatch.DispatchContext, erased: tool_dispatch.ToolInput)
         };
         const queries: []const []const u8 = input.selector.search;
         const output = compactor.search(ctx.allocator, result_store.compactorStore(capability), queries) catch |err| return .{
-            .failure = try ctx.allocator.print("Searching saved turns, tool calls and earlier compactions failed: {s}", .{@errorName(err)}),
+            .failure = try fmt_rt.allocPrint(ctx.allocator, "Searching saved turns, tool calls and earlier compactions failed: {s}", .{@errorName(err)}),
         };
         return .{ .success = output };
     }
@@ -179,8 +180,8 @@ pub fn call(ctx: tool_dispatch.DispatchContext, erased: tool_dispatch.ToolInput)
         if (input.selector == .query or input.selector.range.start_byte != 1) return .{
             .failure = try ctx.allocator.dupe(u8, "Stored images are read as complete images. Use the handle without a query or byte offset."),
         };
-        const images = result_store.loadToolImages(ctx.allocator, capability, input.handle) catch |err| return .{
-            .failure = try formatReadFailure(ctx.allocator, input.handle, err),
+        const images = result_store.loadToolImages(ctx.allocator, capability, input.handle) catch |err| {
+            return formatReadFailureResult(ctx, input.handle, err);
         };
         errdefer @import("../../core/shared/types.zig").freeToolImages(ctx.allocator, images);
         return .{ .rich = .{
@@ -197,7 +198,7 @@ pub fn call(ctx: tool_dispatch.DispatchContext, erased: tool_dispatch.ToolInput)
     }
 
     const output = readOutput(ctx, input) catch |err| {
-        return .{ .failure = try formatReadFailure(ctx.allocator, input.handle, err) };
+        return formatReadFailureResult(ctx, input.handle, err);
     };
     errdefer ctx.allocator.free(output);
     if (input.opens_record) if (ctx.session_child_capability) |capability| try reportOpenedRecord(ctx, capability, input.handle);
@@ -292,15 +293,21 @@ fn readOutput(ctx: tool_dispatch.DispatchContext, input: *Input) ![]u8 {
     };
 }
 
-fn formatReadFailure(alloc: Allocator, handle: []const u8, err: anyerror) ![]u8 {
+fn formatReadFailureResult(ctx: tool_dispatch.DispatchContext, handle: []const u8, err: anyerror) !tool_dispatch.ToolResult {
     const safe_handle = model_context_encoding.scalar(handle);
     if (err == error.ResultHandleNotFound) {
-        return alloc.print(
+        return tool_dispatch.failureWithScalar(
+            ctx,
             "read_tool_result failed for handle {f}: ResultHandleNotFound. No exact match exists in the active tool-result store; handles are session-scoped and must be copied exactly from the tool result preview.",
             .{safe_handle},
         );
     }
-    return alloc.print("read_tool_result failed for handle {f}: {s}", .{ safe_handle, @errorName(err) });
+    return tool_dispatch.failureWithScalar(ctx, "read_tool_result failed for handle {f}: {s}", .{ safe_handle, @errorName(err) });
+}
+
+fn formatReadFailure(alloc: Allocator, handle: []const u8, err: anyerror) ![]u8 {
+    const res = try formatReadFailureResult(.{ .allocator = alloc }, handle, err);
+    return res.failure;
 }
 
 pub fn readsOnly(_: tool_dispatch.ToolInput) bool {
@@ -313,6 +320,18 @@ pub fn isIrreversible(_: tool_dispatch.ToolInput) bool {
 
 /// Labels each call by what it reads. See `read_tool_result_presentation.zig`.
 pub const presentation = read_result_presentation.presentation;
+
+test "read_tool_result decode parses its arguments in the scratch allocator and leaves only the input in the turn" {
+    const arguments = "{\"handle\":\"result-1\",\"pad\":[" ++ text_utils.repeat("1,", 16 * 1024) ++ "0]}";
+    var turn: testing_allocator.TurnArena = .init();
+    defer turn.deinit();
+    const input = switch (try decode(.{ .allocator = turn.allocator(), .scratch_allocator = std.testing.allocator }, arguments)) {
+        .input => |value| value.as(Input),
+        .failure => return error.TestUnexpectedResult,
+    };
+    try std.testing.expectEqualStrings("result-1", input.handle);
+    try std.testing.expect(turn.requested_bytes < 4096);
+}
 
 test "read_tool_result decodes range and query inputs" {
     const alloc = std.testing.allocator;
@@ -560,6 +579,10 @@ test "read_tool_result requests sent as JSON text decode and label alike" {
             "T9 toolbox: web_fetch\nCall ID: c\n\nArguments:\n{\"run\":\"web_fetch\",\"arguments\":{\"url\":\"https://example.com\"}}\n\nResult:\n",
         }) ++ @import("fuzz_corpus").read_tool_result_request_text.*),
     });
+}
+
+test "every saved input of the read_tool_result_request_text fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").read_tool_result_request_text);
 }
 
 /// The same bytes read as the head of a saved record a call reopens

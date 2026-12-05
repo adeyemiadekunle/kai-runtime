@@ -23,7 +23,8 @@ const login_words = @import("login_words.zig");
 const runtime_mod = @import("runtime.zig");
 const mcp = @import("../../mcp/mcp.zig");
 const mcp_call_client = @import("mcp_call_client.zig");
-const ui_terminal = @import("../../ui/terminal/terminal.zig");
+const terminal_hangup = @import("../shared/terminal_hangup.zig");
+const login_flow = @import("../auth/login_flow.zig");
 const output_contracts = @import("../output/output_contracts.zig");
 const Host = @import("host.zig").Host;
 
@@ -324,7 +325,7 @@ pub fn writeUsage(w: *Writer, surface: Surface, verb: ?Verb) Writer.Error!void {
             \\usage: {s} add [--global | --project] [--no-login] [--header K=V]... NAME URL
             \\       {s} add [--global | --project] [--env K=V]... NAME -- COMMAND [ARGS...]
             \\       {s} add [--global | --project] [--no-login] slack
-            \\  --global    write ~/.fx/mcp.json, the default
+            \\  --global    write mcp.json in the fx profile (~/.fx, or $FX_HOME), the default
             \\  --project   write ./.mcp.json
             \\  --no-login  don't sign in to an HTTP server that needs a login
             \\
@@ -347,15 +348,17 @@ pub fn writeUsage(w: *Writer, surface: Surface, verb: ?Verb) Writer.Error!void {
             \\  list prints every tool of SERVER and search the tools that best
             \\  match QUERY, one per line: the name, a tab, and the description.
             \\  help prints the arguments TOOL takes and what it does.
-            \\  Works only in a command that fx's shell tool runs, while that shell
-            \\  call runs, so check a slow job with one short shell call per check,
-            \\  not one long loop. Asks permission as a direct call of TOOL would;
-            \\  list, search, and help need none and show only the tools that agent
-            \\  may use.
+            \\  Works only in a command that fx's shell tool runs, until that command
+            \\  ends, also after its shell call returns. Asks permission as a
+            \\  direct call of TOOL would at that moment; in an editor that asks
+            \\  only during a prompt, a call that needs an answer waits up to 2
+            \\  minutes for the next one. list, search, and help need no permission
+            \\  and show only the tools that agent may use.
             \\  Exits 0 on success, 1 when the call fails, 2 for a usage mistake,
-            \\  3 outside a running fx shell call, 4 when too many calls are
-            \\  running, 5 when permission is not granted, and 6 when the tool
-            \\  returns an error.
+            \\  3 outside a command fx's shell tool runs, after that command or its
+            \\  agent ends, after 2 minutes with no prompt to ask in, or against
+            \\  another fx version, 4 when too many calls are running, 5 when
+            \\  permission is not granted, and 6 when the tool returns an error.
             \\
         , .{ p, p, p, p }),
     }
@@ -386,11 +389,16 @@ pub const Context = struct {
     home: []const u8,
     workspace_root: []const u8,
     hosts: Hosts,
+    /// Whether fx's own agent runs the verb (`AI_AGENT=fx`, read by the caller). It may not approve a project server:
+    /// trust comes only from the person.
+    agent_is_fx: bool,
     /// Ends a `show` still connecting, such as when fx quits.
     cancel: ?*const std.atomic.Value(bool) = null,
-    /// How a `login` that signs in and every `logout` send the sign-outs that
-    /// earlier logouts kept (`kept_sign_outs.zig`). Null: they wait for the
-    /// next TUI start, or for an `fx mcp` command that has this.
+    /// How a `login` or an `add` sends the sign-outs that earlier logouts
+    /// kept (`kept_sign_outs.zig`) before it signs in, as `fx login` does,
+    /// and again once it signed in, and how every `logout` sends them. Null:
+    /// they wait for the next TUI start, or for an `fx mcp` command that has
+    /// this.
     kept_sign_outs: ?KeptSignOutRetry = null,
 };
 
@@ -401,13 +409,19 @@ const KeptSignOutRetry = struct {
 
     /// Sends those of the logins saved under `home`; one that fails stays
     /// kept for the next retry, and nothing is said, since the logout that
-    /// kept it already did.
-    fn run(retry: ?KeptSignOutRetry, alloc: Allocator, home: []const u8) void {
+    /// kept it already did. Sign-outs fx dropped before it could revoke them
+    /// get one line on `err`.
+    fn run(retry: ?KeptSignOutRetry, alloc: Allocator, home: []const u8, err: *Writer) void {
         const r = retry orelse return;
         const outcome = kept_sign_outs.retry(alloc, home, r.transport, r.notice);
-        if (outcome.revoked != 0 or outcome.failed) {
-            debug_trace.logf("mcp", "MCP kept sign-outs retried revoked={d} failed={}", .{ outcome.revoked, outcome.failed });
+        if (outcome.revoked != 0 or outcome.failed or outcome.dropped != 0) {
+            debug_trace.logf("mcp", "MCP kept sign-outs retried revoked={d} failed={} dropped={d}", .{ outcome.revoked, outcome.failed, outcome.dropped });
         }
+        if (outcome.dropped == 0) return;
+        const notice: pending_revocation.DroppedNotice = .{ .count = outcome.dropped, .provider = "MCP" };
+        err.print("fx: {f}\n", .{notice}) catch |write_err| {
+            debug_trace.logf("mcp", "dropped MCP kept sign-outs not reported count={d} err={s}", .{ outcome.dropped, @errorName(write_err) });
+        };
     }
 };
 
@@ -485,6 +499,13 @@ fn runParsed(c: Context, arena: Allocator, args: []const []const u8) !u8 {
             return 2;
         },
     };
+    // Trust comes only from the person, so fx's own agent cannot approve a project server, by name or with --all.
+    // This is the one check for `fx mcp approve`, `/mcp approve`, and the /mcp menu's Approve, and it comes before any
+    // file is read. Rejecting a server only takes trust away, so the agent may.
+    if (c.agent_is_fx and command == .approve) {
+        try c.err.print("{s} approve needs a person, so it does not run inside fx's own agent.\n", .{c.surface.prog()});
+        return 1;
+    }
     // Every verb but help and call reads or writes under `~/.fx`; call talks
     // to the running fx over its socket. The shell passes an empty home when
     // `io_mod.homeDir` has none, and a path built from it would land under
@@ -970,7 +991,7 @@ pub fn toolDescription(arena: Allocator, raw: []const u8) !?[]const u8 {
     if (value != .object) return null;
     const d = value.object.get("description") orelse return null;
     if (d != .string) return null;
-    const line = std.mem.trim(u8, d.string[0 .. std.mem.findScalar(u8, d.string, '\n') orelse d.string.len], " \t\r");
+    const line = std.mem.trim(u8, d.string[0 .. std.mem.findScalar(u8, d.string, '\n') orelse d.string.len], &std.ascii.whitespace);
     return line;
 }
 
@@ -1003,6 +1024,8 @@ fn add(c: Context, arena: Allocator, name: []const u8, file: config_file.File, e
         }
         signInAfterAdd(c, arena, name) catch |err| {
             debug_trace.logf("mcp", "MCP sign-in after add failed server={s} err={s}", .{ name, @errorName(err) });
+            // A hung-up terminal ends the command quietly, as it does for `login`.
+            if (err == error.TerminalHungUp) return err;
             try c.err.print("Couldn't check whether {s} needs a login: {s}. {s} login {s} signs in.\n", .{ name, describe(err), c.surface.prog(), name });
         };
     }
@@ -1032,6 +1055,9 @@ fn signInAfterAdd(c: Context, arena: Allocator, name: []const u8) !void {
         try c.out.print("{s} needs a login. Sign in with: {s} login {s}\n", .{ name, c.surface.prog(), name });
         return;
     }
+    // A hung-up terminal ends the add before the sign-in message, with no browser (`tests/tla/cli_hangup/CliHangup.tla` `GoneIsQuiet`).
+    if (c.surface == .cli) try login_flow.failIfTerminalHungUp(std.posix.STDIN_FILENO, std.posix.STDOUT_FILENO);
+    KeptSignOutRetry.run(c.kept_sign_outs, c.gpa, c.home, c.err);
     try c.out.print("{s} needs a login.\n", .{name});
     try c.out.flush();
     const code = (try beginLogin(c, arena, host, server, name, true)) orelse try waitForLogin(c, arena, host, &waiter, true);
@@ -1128,7 +1154,7 @@ fn trust(c: Context, arena: Allocator, action: project_config.ProjectMcpAction) 
         switch (action) {
             .approve, .reject => |name| if (std.mem.eql(u8, s.name, name)) try targets.append(arena, s),
             .approve_all => if (s.held != .rejected) try targets.append(arena, s),
-            .reset => {},
+            .revoke_all, .reset => {},
         }
     }
     if (targets.items.len == 0) {
@@ -1239,7 +1265,7 @@ fn logout(c: Context, arena: Allocator, name: []const u8) !u8 {
     // The sign-out just kept is leased to this fx, so this retry leaves it
     // and sends only older ones.
     try c.out.flush();
-    KeptSignOutRetry.run(c.kept_sign_outs, c.gpa, c.home);
+    KeptSignOutRetry.run(c.kept_sign_outs, c.gpa, c.home, c.err);
     return 0;
 }
 
@@ -1313,6 +1339,9 @@ fn login(c: Context, arena: Allocator, name: []const u8, browser: bool) !u8 {
         try c.err.print("{s} runs a command, so it has no login.\n", .{try safe(arena, name)});
         return 1;
     }
+    // A hung-up terminal ends the login before `beginLogin` binds its port or writes an address, with or without a browser (`tests/tla/cli_hangup/CliHangup.tla` `GoneIsQuiet`).
+    if (c.surface == .cli) try login_flow.failIfTerminalHungUp(std.posix.STDIN_FILENO, std.posix.STDOUT_FILENO);
+    KeptSignOutRetry.run(c.kept_sign_outs, c.gpa, c.home, c.err);
     if (try beginLogin(c, arena, host, server, name, open)) |code| return code;
     // The shell's host reports the address and the outcome in the transcript.
     if (c.surface == .shell) return 0;
@@ -1345,6 +1374,7 @@ fn waitForLogin(c: Context, arena: Allocator, host: *Host, waiter: *Waiter, open
     const name = waiter.name;
     var line: std.ArrayList(u8) = .empty;
     while (true) {
+        if (c.surface == .cli) try login_flow.failIfTerminalHungUp(std.posix.STDIN_FILENO, std.posix.STDOUT_FILENO);
         var done: ?bool = null;
         var unchecked = false;
         var url: ?[]const u8 = null;
@@ -1380,7 +1410,7 @@ fn waitForLogin(c: Context, arena: Allocator, host: *Host, waiter: *Waiter, open
                     try c.out.print("Signed in to {s}, but fx couldn't check the login with it.\n", .{try safe(arena, name)});
                 } else try c.out.print("Signed in to {s}.\n", .{try safe(arena, name)});
                 try c.out.flush();
-                KeptSignOutRetry.run(c.kept_sign_outs, c.gpa, c.home);
+                KeptSignOutRetry.run(c.kept_sign_outs, c.gpa, c.home, c.err);
                 return 0;
             }
             try c.err.print("Couldn't sign in to {s}: {s}.\n", .{ try safe(arena, name), try safeLong(arena, waiter.reason orelse "the server refused") });
@@ -1402,7 +1432,14 @@ fn waitForLogin(c: Context, arena: Allocator, host: *Host, waiter: *Waiter, open
 fn readPasted(arena: Allocator, line: *std.ArrayList(u8)) !?[]const u8 {
     var fds = [_]std.posix.pollfd{.{ .fd = std.posix.STDIN_FILENO, .events = std.posix.POLL.IN, .revents = 0 }};
     if (try std.posix.poll(&fds, 100) == 0) return null;
-    return readPastedFrom(arena, line, std.posix.STDIN_FILENO, std.posix.read, ui_terminal.terminalGone, sleepPasteSlice);
+    return readPastedFrom(arena, line, std.posix.STDIN_FILENO, std.posix.read, pasteReadGone, sleepPasteSlice);
+}
+
+/// Whether a paste read that failed, or ended, means the terminal hung up. End of
+/// file is no read error, so only the hang-up check decides it.
+fn pasteReadGone(fd: std.posix.fd_t, err: anyerror) bool {
+    if (err == error.EndOfStream) return terminal_hangup.terminalInputGone(fd);
+    return terminal_hangup.terminalGone(fd, err);
 }
 
 /// Reads what waits on `fd` and takes a complete line from it. Test seam for the read, the hang-up check, and the wait.
@@ -1413,8 +1450,9 @@ fn readPastedFrom(arena: Allocator, line: *std.ArrayList(u8), fd: std.posix.fd_t
         sleepFn();
         return null;
     };
-    // stdin closed: wait for the browser instead.
+    // stdin closed: wait for the browser instead, unless the terminal hung up.
     if (n == 0) {
+        if (goneFn(fd, error.EndOfStream)) return error.TerminalHungUp;
         sleepFn();
         return null;
     }
@@ -1501,6 +1539,15 @@ test "a complete pasted line is returned without its line break, without sleepin
     try testing.expectEqual(@as(usize, 0), CountingSleep.calls);
 }
 
+test "FXC-2568: a paste read at end of file on a terminal that hung up ends the login as a hang-up, without sleeping" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    var line: std.ArrayList(u8) = .empty;
+    CountingSleep.calls = 0;
+    try testing.expectError(error.TerminalHungUp, readPastedFrom(arena_state.allocator(), &line, std.posix.STDIN_FILENO, readNothing, goneYes, CountingSleep.sleep));
+    try testing.expectEqual(@as(usize, 0), CountingSleep.calls);
+}
+
 fn parseCli(arena: Allocator, args: []const []const u8) !Parsed {
     return parse(arena, .cli, args);
 }
@@ -1540,6 +1587,15 @@ test "FXC-2450: toolDescription returns OutOfMemory when the tool JSON parse run
     const first_line = (try toolDescription(arena.allocator(), "{\"description\":\"Reads a file.\\nMore.\"}")).?;
     try std.testing.expectEqualStrings("Reads a file.", first_line);
     try std.testing.expectEqual(@as(?[]const u8, null), try toolDescription(arena.allocator(), "not json"));
+}
+
+test "a tool description's first line drops every ASCII whitespace byte around it, VT and FF too" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try std.testing.expectEqualStrings("", (try toolDescription(a, "{\"description\":\"\\u000b\"}")).?);
+    try std.testing.expectEqualStrings("", (try toolDescription(a, "{\"description\":\"\\u000c\\nMore.\"}")).?);
+    try std.testing.expectEqualStrings("Reads a file.", (try toolDescription(a, "{\"description\":\" \\u000bReads a file.\\u000c\\r\\nMore.\"}")).?);
 }
 
 test "a server name is letters, digits, underscores, and hyphens" {
@@ -1706,6 +1762,14 @@ test "status words: an idle server says a saved login only when it holds one, he
     try testing.expectEqualStrings("waiting for approval", try statusText(a, s));
 }
 
+test "fx mcp add help names the profile folder that FX_HOME can move" {
+    const alloc = std.testing.allocator;
+    var out: Writer.Allocating = .init(alloc);
+    defer out.deinit();
+    try writeUsage(&out.writer, .cli, .add);
+    try std.testing.expect(std.mem.find(u8, out.written(), "  --global    write mcp.json in the fx profile (~/.fx, or $FX_HOME), the default\n") != null);
+}
+
 test "every verb that uses ~/.fx needs an absolute home" {
     const NoHosts = struct {
         fn get(_: *anyopaque, _: ?runtime_mod.Notify) anyerror!?*Host {
@@ -1728,11 +1792,48 @@ test "every verb that uses ~/.fx needs an absolute home" {
             .home = home,
             .workspace_root = "/Users/example/project",
             .hosts = .{ .context = &unused, .get = NoHosts.get, .release = NoHosts.release, .changed = NoHosts.changed },
+            .agent_is_fx = false,
         };
         try testing.expectEqual(@as(u8, 1), run(c, &.{ "add", "probe", "http://127.0.0.1:9/mcp" }));
         try testing.expectEqualStrings("/mcp: HOME is not set to an absolute path\n", err.written());
         try testing.expectEqual(@as(u8, 0), run(c, &.{"help"}));
         try testing.expect(out.written().len > 0);
+    }
+}
+
+test "fx's own agent cannot approve a project server on either surface, before any file is read" {
+    const NoHosts = struct {
+        fn get(_: *anyopaque, _: ?runtime_mod.Notify) anyerror!?*Host {
+            return error.TestUnexpectedResult;
+        }
+        fn release(_: *anyopaque, _: *Host) void {}
+        fn changed(_: *anyopaque) void {}
+    };
+    var unused: u8 = 0;
+    for ([_]Surface{ .cli, .shell }) |surface| {
+        for ([_][]const []const u8{ &.{ "approve", "docs" }, &.{ "approve", "--all" } }) |args| {
+            var out: Writer.Allocating = .init(testing.allocator);
+            defer out.deinit();
+            var err: Writer.Allocating = .init(testing.allocator);
+            defer err.deinit();
+            // No home and hosts that fail the test if asked: the refusal must come before either is used.
+            const c: Context = .{
+                .gpa = testing.allocator,
+                .out = &out.writer,
+                .err = &err.writer,
+                .surface = surface,
+                .home = "",
+                .workspace_root = "/Users/example/project",
+                .hosts = .{ .context = &unused, .get = NoHosts.get, .release = NoHosts.release, .changed = NoHosts.changed },
+                .agent_is_fx = true,
+            };
+            try testing.expectEqual(@as(u8, 1), run(c, args));
+            const want = if (surface == .cli) "fx mcp" else "/mcp";
+            const expected = try testing.allocator.print("{s} approve needs a person, so it does not run inside fx's own agent.\n", .{want});
+            defer testing.allocator.free(expected);
+            try testing.expectEqualStrings(expected, err.written());
+            try testing.expectEqualStrings("", out.written());
+        }
     }
 }
 

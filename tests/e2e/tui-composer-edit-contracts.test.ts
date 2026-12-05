@@ -18,14 +18,17 @@ import {
   composerContains,
   FAKE_GATEWAY_MODEL,
   fakeGatewayFinalText,
+  fakeGatewayToolCall,
   hasEmptyComposer,
   startDynamicFakeGateway,
   startFakeGateway,
   TmuxSession,
   tmuxAvailable,
+  tmuxRawPasteFlags,
   turnSettled,
   shellQuote,
 } from "./tmux-helpers";
+import { catalogMenuItemCount } from "./tui-render-assertions";
 
 const HAS_TMUX = tmuxAvailable();
 const tmuxTest = test.skipIf(!HAS_TMUX);
@@ -39,6 +42,7 @@ const UNSUPPORTED_BYTES_NOTICE = "Pasted text contains unsupported bytes and was
 const CLIPBOARD_CHECK_TRACE = "composer paste empty action=clipboard_image";
 const MENU_BORROW_TRACE = "composer paste empty action=none reason=menu_borrows_composer";
 const CONTROL_ONLY_PASTE_TRACE = "composer paste dropped bytes=2 reason=unsupported_bytes";
+const STALLED_PASTE_NOTICE = "The paste stopped before it finished, so fx dropped it. Paste again.";
 const MANAGED_REVIEW_BODY = "GROUP_C_MANAGED_REVIEW_BODY";
 const WORKSPACE_REVIEW_BODY = "GROUP_C_WORKSPACE_REVIEW_BODY";
 
@@ -343,6 +347,19 @@ function pasteThenKey(active: TmuxSession, text: string, key: string): void {
   ], { stdio: "pipe" });
 }
 
+/// Writes `bytes` to the pane in one tmux write, markers and line feeds as
+/// they are, as a terminal that frames the paste itself would.
+function writeRawBytes(active: TmuxSession, bytes: string): void {
+  const buffer = `${active.name}-raw-bytes`;
+  execFileSync("tmux", ["load-buffer", "-b", buffer, "-"], {
+    input: bytes,
+    stdio: ["pipe", "pipe", "pipe"],
+  });
+  execFileSync("tmux", [
+    "paste-buffer", ...tmuxRawPasteFlags(), "-d", "-r", "-b", buffer, "-t", active.name,
+  ], { stdio: "pipe" });
+}
+
 async function selectReviewSkill(
   active: TmuxSession,
   selectWorkspace = false,
@@ -418,15 +435,69 @@ tmuxTest(
 
     await active.sendText("/model");
     await active.waitForPane(
-      (pane) => pane.includes("Models") && pane.includes("esc close"),
+      (pane) => catalogMenuItemCount(pane.split("\n"), "models") !== null && pane.includes("esc close"),
       TIMEOUT,
     );
 
     await active.sendHexBytes([...PASTE_START, ...PASTE_END]);
     await waitForTraceOrExit(active, MENU_BORROW_TRACE);
     const pane = await active.waitForPane((pane) => pane.includes("esc close"), TIMEOUT);
-    expect(pane).toContain("Models");
+    expect(catalogMenuItemCount(pane.split("\n"), "models")).not.toBeNull();
     expect(readFileSync(join(root!, "trace.log"), "utf8")).not.toContain(CLIPBOARD_CHECK_TRACE);
+    expectCleanRuntime(active);
+  },
+  TIMEOUT,
+);
+
+tmuxTest(
+  "a composer paste whose end never comes ends after a second and keeps the draft",
+  async () => {
+    const active = await startFx(true, 1, false, "input");
+    await active.sendLiteralText("keep");
+    await active.waitForPane((pane) => composerContains(pane, "keep"), TIMEOUT);
+
+    await active.sendHexBytes([...PASTE_START, ...textHex("hello")]);
+    const pane = await active.waitForText(STALLED_PASTE_NOTICE, TIMEOUT);
+    expect(pane).not.toContain("keephello");
+    await waitForTraceOrExit(active, "composer paste dropped bytes=5 reason=stalled");
+
+    // The keys after the stall are the person's again, and a new paste lands whole.
+    await active.sendLiteralText("x");
+    await active.waitForPane((pane) => composerContains(pane, "keepx"), TIMEOUT);
+    await active.sendHexBytes([...PASTE_START, ...textHex(" world"), ...PASTE_END]);
+    await active.waitForPane((pane) => composerContains(pane, "keepx world"), TIMEOUT);
+    expect(gateway!.requests).toHaveLength(0);
+    expectCleanRuntime(active);
+  },
+  TIMEOUT,
+);
+
+tmuxTest(
+  "a paste whose rest waits unread while fx is stopped lands whole and sends nothing",
+  async () => {
+    const active = await startFx(true, 1, false, "input");
+    await active.sendLiteralText("pre ");
+    await active.waitForPane((pane) => composerContains(pane, "pre"), TIMEOUT);
+
+    await active.sendHexBytes([...PASTE_START, ...textHex("alpha")]);
+    await waitForTraceOrExit(active, "paste begin owner=composer");
+    // fx stops for longer than the stall time while the rest of the paste,
+    // with a newline in it, waits in the terminal.
+    const pid = active.processPid();
+    process.kill(pid, "SIGSTOP");
+    try {
+      await active.sendHexBytes([...textHex("beta\ngamma"), ...PASTE_END]);
+      await Bun.sleep(1_500);
+    } finally {
+      process.kill(pid, "SIGCONT");
+    }
+
+    await waitForTraceOrExit(active, "paste end owner=composer");
+    await active.sendLiteralText("!");
+    const pane = await active.waitForPane((pane) => pane.includes("gamma!"), TIMEOUT);
+    expect(pane).not.toContain(STALLED_PASTE_NOTICE);
+    expect(readFileSync(join(root!, "trace.log"), "utf8")).not.toContain("reason=stalled");
+    expect(gateway!.requests).toHaveLength(0);
     expectCleanRuntime(active);
   },
   TIMEOUT,
@@ -663,6 +734,103 @@ tmuxTest(
     await active.sendKeys("Enter");
     await waitForGatewayRequest();
     expect(finalUserText()).toBe(`is there a download optimization to make? ${body}`);
+    expectCleanRuntime(active);
+  },
+  TIMEOUT,
+);
+
+tmuxTest(
+  "a large paste that the terminal sends as back-to-back blocks stays one paste",
+  async () => {
+    const active = await startFx(true, 1, false, "input");
+    const lines = Array.from(
+      { length: 400 },
+      (_, index) =>
+        `{"imageOffset":${37760464 + index},"symbol":"ChromeWebAppShortcutCopierMain","imageIndex":1},`,
+    );
+    const body = lines.join("\n");
+    const cut = Math.floor(body.length / 2);
+    // iTerm2, VS Code's terminal and Neovim's :terminal send one large paste
+    // as several bracketed blocks with nothing between them.
+    writeRawBytes(
+      active,
+      `\x1b[200~${body.slice(0, cut)}\x1b[201~\x1b[200~${body.slice(cut)}\x1b[201~`,
+    );
+    await waitForTraceOrExit(active, "paste end owner=composer");
+    const trace = readFileSync(join(root!, "trace.log"), "utf8");
+    expect(trace).toContain(`paste end owner=composer bytes=${body.length}`);
+    expect(trace).not.toContain("paste suffix dropped");
+
+    await active.waitForPane((pane) => composerContains(pane, "[Pasted text #1, 400 lines]"), TIMEOUT);
+    const pane = await active.capturePane();
+    expect(pane).not.toContain(SUFFIX_IGNORED_NOTICE);
+    expect(pane).not.toContain("[Pasted text #2");
+    expect(gateway?.requestCount()).toBe(0);
+
+    await active.sendKeys("Enter");
+    await waitForGatewayRequest();
+    expect(finalUserText()).toBe(body);
+    expectCleanRuntime(active);
+  },
+  TIMEOUT,
+);
+
+tmuxTest(
+  "a paste whose next block's start marker is split across two reads stays one paste",
+  async () => {
+    const active = await startFx(true, 1, false, "input");
+    const lines = Array.from({ length: 400 }, (_, index) => `split block line ${String(index).padStart(5, "0")}`);
+    const body = lines.join("\n");
+    const cut = Math.floor(body.length / 2);
+    writeRawBytes(active, `\x1b[200~${body.slice(0, cut)}\x1b[201~\x1b[2`);
+    // fx reads everything that waits, so the rest is a later read.
+    await Bun.sleep(300);
+    writeRawBytes(active, `00~${body.slice(cut)}\x1b[201~`);
+    await waitForTraceOrExit(active, "paste end owner=composer");
+    const trace = readFileSync(join(root!, "trace.log"), "utf8");
+    expect(trace).toContain(`paste end owner=composer bytes=${body.length}`);
+    expect(trace).not.toContain("paste suffix dropped");
+
+    await active.waitForPane((pane) => composerContains(pane, "[Pasted text #1, 400 lines]"), TIMEOUT);
+    const pane = await active.capturePane();
+    expect(pane).not.toContain(SUFFIX_IGNORED_NOTICE);
+    expect(composerContains(pane, "00~")).toBe(false);
+
+    await active.sendKeys("Enter");
+    await waitForGatewayRequest();
+    expect(finalUserText()).toBe(body);
+    expectCleanRuntime(active);
+  },
+  TIMEOUT,
+);
+
+tmuxTest(
+  "Esc in the same read as a finished paste keeps the paste",
+  async () => {
+    const active = await startFx(true, 1, false, "input");
+    const lines = Array.from({ length: 400 }, (_, index) => `esc after paste line ${String(index).padStart(5, "0")}`);
+    const body = lines.join("\n");
+    // An Esc could begin the start marker of a next block, so fx waits for
+    // more bytes; none come.
+    writeRawBytes(active, `\x1b[200~${body}\x1b[201~\x1b`);
+    const tracePath = join(root!, "trace.log");
+    const settled = /paste suffix dropped|reason=stalled/;
+    const started = Date.now();
+    while (!settled.test(readFileSync(tracePath, "utf8")) && Date.now() - started < TIMEOUT) {
+      await Bun.sleep(25);
+    }
+    const trace = readFileSync(tracePath, "utf8");
+    expect(trace).toContain(`paste end owner=composer bytes=${body.length}`);
+    expect(trace).toContain("paste suffix dropped owner=composer bytes=1 reason=same_delivery_as_end_marker");
+    expect(trace).not.toContain("reason=stalled");
+
+    await active.waitForText(SUFFIX_IGNORED_NOTICE, TIMEOUT);
+    await active.waitForPane((pane) => composerContains(pane, "[Pasted text #1, 400 lines]"), TIMEOUT);
+    expect(await active.capturePane()).not.toContain("The paste stopped before it finished");
+
+    await active.sendKeys("Enter");
+    await waitForGatewayRequest();
+    expect(finalUserText()).toBe(body);
     expectCleanRuntime(active);
   },
   TIMEOUT,
@@ -1468,14 +1636,16 @@ function writeToFx(bytes: string): void {
 // tmux keeps the kitty clipboard protocol (OSC 5522) from the pane, so these
 // tests are the terminal themselves: they run fx on its own pty and answer the
 // way Ghostty 1.4 and kitty answer over SSH.
-async function startFxOnPty(): Promise<void> {
+// A test that sets `answer` gets every gateway request; the others get one
+// final reply.
+async function startFxOnPty(answer?: (body: string) => Response | Promise<Response>): Promise<void> {
   root = realpathSync(mkdtempSync(join(tmpdir(), "fx-terminal-clipboard-")));
   const home = join(root, "home");
   const workspace = join(root, "workspace");
   mkdirSync(join(home, ".fx"), { recursive: true });
   mkdirSync(workspace);
   writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({}));
-  gateway = startFakeGateway([fakeGatewayFinalText("clipboard image received")], {
+  const options = {
     models: [{
       id: FAKE_GATEWAY_MODEL,
       type: "language",
@@ -1483,7 +1653,10 @@ async function startFxOnPty(): Promise<void> {
       context_window: 200_000,
       max_tokens: 8_000,
     }],
-  });
+  };
+  gateway = answer
+    ? startDynamicFakeGateway(answer, options)
+    : startFakeGateway([fakeGatewayFinalText("clipboard image received")], options);
 
   ptyOutput = "";
   ptyFx = Bun.spawn([FX_BIN], {
@@ -1705,6 +1878,149 @@ test(
       () => visibleText(ptyOutput.slice(beforeBracketed)).includes("after"),
       "bracketed paste after denial",
     );
+    expect(ptyFx!.exitCode).toBeNull();
+  },
+  TIMEOUT,
+);
+
+const PASTE_DROPPED_NOTICE = "this prompt doesn't take pasted text";
+
+function sendPasteEventText(text: string): void {
+  writeToFx("\x1b]5522;type=read:status=OK\x1b\\");
+  writeToFx(`\x1b]5522;type=read:status=DATA:mime=dGV4dC9wbGFpbg==;${Buffer.from(text).toString("base64")}\x1b\\`);
+  writeToFx("\x1b]5522;type=read:status=DONE\x1b\\");
+}
+
+// The main agent starts a subagent, and the subagent asks one question. fx
+// sends a subagent's question to its parent, so main asks the person in its
+// own box. The subagent asks only once the test calls `showQuestion`, so the
+// test can open a menu first. `answers` gets each request that carries the
+// person's answer.
+function heldSubagentQuestion(question: string) {
+  let showQuestion!: () => void;
+  const shown = new Promise<void>((resolve) => {
+    showQuestion = resolve;
+  });
+  const answers: string[] = [];
+  const subagentQuestion = "PASTE_EVENT_SUBAGENT_QUESTION which way should I go?";
+  const options = [{ label: "OptAlpha" }, { label: "OptBeta" }];
+  const answer = async (body: string): Promise<Response> => {
+    if (body.includes("PASTE_EVENT_SUBAGENT_TASK") && !body.includes("PASTE_EVENT_MAIN_TURN")) {
+      if (body.includes('"ask_1"')) return fakeGatewayFinalText("SUBAGENT_DONE");
+      await shown;
+      return fakeGatewayToolCall("ask_1", "ask_user_question", {
+        questions: [{ question: subagentQuestion, options }],
+      });
+    }
+    if (!body.includes('"spawn_1"')) {
+      return fakeGatewayToolCall("spawn_1", "subagent", {
+        request: { action: "message", agent: "helper", message: "PASTE_EVENT_SUBAGENT_TASK" },
+      });
+    }
+    if (body.includes('"main_ask_1"')) {
+      answers.push(body);
+      return fakeGatewayFinalText("MAIN_ANSWERED");
+    }
+    if (body.includes(subagentQuestion)) {
+      return fakeGatewayToolCall("main_ask_1", "ask_user_question", { questions: [{ question, options }] });
+    }
+    return fakeGatewayFinalText("MAIN_DONE");
+  };
+  return { answer, answers, showQuestion };
+}
+
+async function runMainTurnWithHeldQuestion(): Promise<void> {
+  writeToFx("PASTE_EVENT_MAIN_TURN\r");
+  await waitForOutput(() => visibleText(ptyOutput).includes("MAIN_DONE"), "the main turn's reply");
+}
+
+async function waitForScreenText(text: string, since: number, label: string): Promise<void> {
+  await waitForOutput(() => visibleText(ptyOutput.slice(since)).includes(text), label);
+}
+
+// Shows the held question, moves to its freeform row, and pastes `text` with
+// a paste event, then sends the answer. Fails at once if fx drops the paste.
+// Returns where fx's output stood when the answer was sent.
+async function pasteEventIntoFreeformAnswer(
+  held: ReturnType<typeof heldSubagentQuestion>,
+  question: string,
+  text: string,
+): Promise<number> {
+  const beforeQuestion = ptyOutput.length;
+  held.showQuestion();
+  await waitForScreenText(question, beforeQuestion, "main's question");
+
+  const beforeUp = ptyOutput.length;
+  writeToFx("\x1b[A");
+  await waitForOutput(() => ptyOutput.length > beforeUp, "the freeform row");
+
+  const beforePaste = ptyOutput.length;
+  sendPasteEventListing("c2VjcmV0MTIz", "text/plain");
+  const expectedRead = "\x1b]5522;type=read:pw=c2VjcmV0MTIz:name=UGFzdGUgZXZlbnQ=;dGV4dC9wbGFpbg==\x1b\\";
+  await waitForOutput(
+    () =>
+      ptyOutput.slice(beforePaste).includes(expectedRead) ||
+      visibleText(ptyOutput.slice(beforePaste)).includes(PASTE_DROPPED_NOTICE),
+    "the paste event read request or the drop notice",
+  );
+  expect(visibleText(ptyOutput.slice(beforePaste))).not.toContain(PASTE_DROPPED_NOTICE);
+
+  const beforeReply = ptyOutput.length;
+  sendPasteEventText(text);
+  await waitForScreenText(text, beforeReply, "the pasted answer");
+
+  const beforeSubmit = ptyOutput.length;
+  writeToFx("\r");
+  await waitForOutput(() => held.answers.length > 0, "main's next request");
+  expect(held.answers[0]).toContain(text);
+  return beforeSubmit;
+}
+
+test(
+  "kitty paste event answers a freeform question over the /login key field and leaves the field open",
+  async () => {
+    const question = "QUESTION_OVER_KEY pick one";
+    const held = heldSubagentQuestion(question);
+    await startFxOnPty(held.answer);
+    await runMainTurnWithHeldQuestion();
+
+    let since = ptyOutput.length;
+    writeToFx("/login\r");
+    await waitForOutput(() => {
+      const screen = visibleText(ptyOutput.slice(since));
+      return screen.includes("vercel") && screen.includes("codex");
+    }, "the /login providers");
+    since = ptyOutput.length;
+    writeToFx("\r");
+    await waitForScreenText("api-key", since, "the vercel sign-in methods");
+    since = ptyOutput.length;
+    writeToFx("\x1b[B\r");
+    await waitForScreenText("paste a key", since, "the api key list");
+    since = ptyOutput.length;
+    writeToFx("\x1b[B\r");
+    await waitForScreenText("Paste or type a key", since, "the api key field");
+
+    const beforeSubmit = await pasteEventIntoFreeformAnswer(held, question, "pasted-answer-over-key");
+    await waitForScreenText("Paste or type a key", beforeSubmit, "the api key field after the answer");
+    expect(ptyFx!.exitCode).toBeNull();
+  },
+  TIMEOUT,
+);
+
+test(
+  "kitty paste event answers a freeform question over an open /fork list and leaves the list open",
+  async () => {
+    const question = "QUESTION_OVER_FORK pick one";
+    const held = heldSubagentQuestion(question);
+    await startFxOnPty(held.answer);
+    await runMainTurnWithHeldQuestion();
+
+    const beforeFork = ptyOutput.length;
+    writeToFx("/fork\r");
+    await waitForScreenText("Select a prompt to fork before", beforeFork, "the /fork list");
+
+    const beforeSubmit = await pasteEventIntoFreeformAnswer(held, question, "pasted-answer-over-fork");
+    await waitForScreenText("Select a prompt to fork before", beforeSubmit, "the /fork list after the answer");
     expect(ptyFx!.exitCode).toBeNull();
   },
   TIMEOUT,

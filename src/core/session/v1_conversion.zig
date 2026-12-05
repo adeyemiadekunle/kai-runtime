@@ -10,6 +10,7 @@
 //! this file never sees the session manager.
 
 const std = @import("std");
+const collections = @import("../shared/collections.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const image_attachments = @import("../images/image_attachments.zig");
 const io_mod = @import("../shared/io.zig");
@@ -144,8 +145,12 @@ pub fn kindProblem(store: *session_store.Store, alloc: Allocator, id: []const u8
         .too_large => {},
         .bytes => |bytes| {
             defer alloc.free(bytes);
-            if (!(std.json.validate(alloc, bytes) catch false)) return problem.set("session.json is not valid JSON", .{});
-            if (isConversationMetadata(alloc, bytes) catch false) return problem.set("its subagent marker can't be read ({s})", .{@errorName(err)});
+            // Running out of memory says nothing about the JSON, so it is
+            // reported as such, not as a malformed file.
+            const valid = std.json.validate(alloc, bytes) catch |check_err| return problem.set("session.json can't be checked ({s})", .{@errorName(check_err)});
+            if (!valid) return problem.set("session.json is not valid JSON", .{});
+            const conversation = isConversationMetadata(alloc, bytes) catch |check_err| return problem.set("session.json can't be checked ({s})", .{@errorName(check_err)});
+            if (conversation) return problem.set("its subagent marker can't be read ({s})", .{@errorName(err)});
         },
     }
     return problem.set("session.json can't be read in any format this fx knows ({s})", .{@errorName(err)});
@@ -189,7 +194,7 @@ pub fn rootIdsUntil(alloc: Allocator, home: []const u8, stop: anytype, complete:
     complete.* = true;
     var store = try session_store.Store.initReadOnlyFromHome(alloc, home, "/");
     defer store.deinit(alloc);
-    var roots: std.ArrayList(Root) = .empty;
+    var roots: collections.List(Root) = .empty;
     errdefer {
         for (roots.items) |root| root.deinit(alloc);
         roots.deinit(alloc);
@@ -201,6 +206,7 @@ pub fn rootIdsUntil(alloc: Allocator, home: []const u8, stop: anytype, complete:
         // Asked only when a folder is left, so a scan with nothing to read
         // is complete however late it starts.
         if (stopNow(stop)) {
+            debug_trace.logf("convert", "action=ScanCancelled session={s} scan=roots", .{id});
             alloc.free(id);
             complete.* = false;
             break;
@@ -253,7 +259,7 @@ pub fn strayChildren(alloc: Allocator, home: []const u8, stop: anytype, complete
     complete.* = true;
     var store = try session_store.Store.initReadOnlyFromHome(alloc, home, "/");
     defer store.deinit(alloc);
-    var strays: std.ArrayList(Stray) = .empty;
+    var strays: collections.List(Stray) = .empty;
     errdefer {
         for (strays.items) |stray| stray.deinit(alloc);
         strays.deinit(alloc);
@@ -263,6 +269,7 @@ pub fn strayChildren(alloc: Allocator, home: []const u8, stop: anytype, complete
         const id = (try candidates.nextId(alloc, null)) orelse break;
         defer alloc.free(id);
         if (stopNow(stop)) {
+            debug_trace.logf("convert", "action=ScanCancelled session={s} scan=strays", .{id});
             complete.* = false;
             break;
         }
@@ -306,7 +313,7 @@ fn parentOf(store: *session_store.Store, alloc: Allocator, id: []const u8) !?[]u
     for ([_][]const u8{ "owner.json", "control.json" }) |name| {
         const bytes = (try readFileIfPresent(a, &subagent, name, child_state.max_state_bytes + 1)) orelse continue;
         const Named = struct { parent_id: ?[]const u8 = null };
-        const named = json_decode.parseFromSliceLeaky(Named, a, bytes, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+        const named = json_decode.text_only.parseFromSliceLeaky(Named, a, bytes, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => continue,
         };
@@ -340,19 +347,22 @@ pub fn readDetail(alloc: Allocator, home: []const u8, id: []const u8, problem: *
     return try store.loadReadOnlyDetail(alloc, id, .{ .allow_large_legacy = true });
 }
 
-/// Every v1 root as v1's own listing shows it, but `active_id`, without
-/// refreshing v1's listing cache. A root v1 cannot read is listed too
-/// (`tests/tla/session_manager/V1Conversion.tla` Listed), with its folder's time and nothing
-/// else, so opening it can say why it is refused; so is a folder whose
-/// kind cannot be told. Caller owns the result.
-pub fn listRoots(alloc: Allocator, home: []const u8, active_id: ?[]const u8) !session_catalog_cache.ActionableSessionCatalog {
-    var store = try session_store.Store.initReadOnlyFromHome(alloc, home, "/");
-    defer store.deinit(alloc);
-    const sessions = &(store.canonical_root.sessions orelse return .{});
-    var catalog = try session_catalog_cache.listActionableCatalog(store, alloc, active_id);
-    errdefer catalog.deinit(alloc);
+/// Lists a root v1 could not read, with its folder's time and nothing else,
+/// so opening it can say why it is refused. `cancel` ends the walk between
+/// sessions, since reading each one costs I/O.
+fn appendUnreadableRoots(
+    store: *session_store.Store,
+    alloc: Allocator,
+    catalog: *session_catalog_cache.ActionableSessionCatalog,
+    cancel: ?*const std.atomic.Value(bool),
+) !void {
+    const sessions = &(store.canonical_root.sessions orelse return);
     for (catalog.invalid_ids.items) |id| {
-        const kind = kindOf(&store, alloc, id) catch |err| switch (err) {
+        if (cancel) |stop| if (stop.load(.acquire)) {
+            debug_trace.logf("convert", "action=ListUnreadableCancelled session={s}", .{id});
+            return error.Cancelled;
+        };
+        const kind = kindOf(store, alloc, id) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => blk: {
                 debug_trace.logf("convert", "action=KindUnknown session={s} err={s}", .{ id, @errorName(err) });
@@ -378,13 +388,34 @@ pub fn listRoots(alloc: Allocator, home: []const u8, active_id: ?[]const u8) !se
             return err;
         };
     }
+}
+
+/// Every v1 root as v1's own listing shows it, but `active_id`, refreshing
+/// v1's listing cache with the rows it verified so the next listing need not
+/// read them again, unless `cancel` ends the scan first. A root v1 cannot read
+/// is listed too
+/// (`tests/tla/session_manager/V1Conversion.tla` Listed), with its folder's time and nothing
+/// else, so opening it can say why it is refused; so is a folder whose
+/// kind cannot be told. Caller owns the result.
+pub fn listRoots(
+    alloc: Allocator,
+    home: []const u8,
+    active_id: ?[]const u8,
+    cancel: ?*const std.atomic.Value(bool),
+) !session_catalog_cache.ActionableSessionCatalog {
+    var store = try session_store.Store.initReadOnlyFromHome(alloc, home, "/");
+    defer store.deinit(alloc);
+    if (store.canonical_root.sessions == null) return .{};
+    var catalog = try session_catalog_cache.listActionableCatalog(store, alloc, active_id, cancel);
+    errdefer catalog.deinit(alloc);
+    try appendUnreadableRoots(&store, alloc, &catalog, cancel);
     return catalog;
 }
 
 /// Whether v1's folder holds a session its listing could not read, which a
 /// latest resume reports as unreadable rather than absent, as v1 did (D76).
 pub fn hasUnreadable(alloc: Allocator, home: []const u8) !bool {
-    var catalog = try listRoots(alloc, home, null);
+    var catalog = try listRoots(alloc, home, null, null);
     defer catalog.deinit(alloc);
     return catalog.invalid_ids.items.len > 0;
 }
@@ -477,11 +508,11 @@ fn recordUnsafe(store: *session_store.Store, id: []const u8, role: MemberRole, p
 pub fn hasFolder(home: []const u8, id: []const u8) !bool {
     var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const path = try std.mem.print(&buffer, "{s}/{s}/{s}/{s}", .{ profile_paths.rootParent(home), profile_paths.rootName(), profile_paths.sessions_dir_name, id });
-    _ = std.Io.Dir.cwd().statFile(io_mod.getIo(), path, .{ .follow_symlinks = false }) catch |err| return switch (err) {
+    _ = io_mod.statFile(std.Io.Dir.cwd(), path, .{ .follow_symlinks = false }) catch |err| return switch (err) {
         error.FileNotFound => false,
         else => err,
     };
-    return true;
+    return id.len > 0;
 }
 
 // ---------------------------------------------------------------------------
@@ -506,14 +537,14 @@ pub fn releaseLocked(alloc: Allocator, locked: *Locked) void {
 pub const Family = struct {
     alloc: Allocator,
     /// `members[0]` is the root.
-    members: std.ArrayList(Locked) = .empty,
+    members: collections.List(Locked) = .empty,
     /// The root's `subagent/children.json`, read under its lock; empty in
     /// schema 3, whose relationship index names children but keeps no
     /// registry.
     registry: child_state.Registry,
     /// The children the root names whose folder is gone: recorded lost
     /// (D33), and their staging swept with the family's.
-    absent: std.ArrayList([]u8) = .empty,
+    absent: collections.List([]u8) = .empty,
 
     pub fn release(family: *Family) void {
         for (family.members.items) |*member| releaseLocked(family.alloc, member);
@@ -546,7 +577,7 @@ pub fn lockFamily(alloc: Allocator, store: *session_store.Store, root_id: []cons
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
     const a = arena.allocator();
-    var child_ids: std.ArrayList([]const u8) = .empty;
+    var child_ids: collections.List([]const u8) = .empty;
     if (try readRegistry(alloc, a, &family.members.items[0].dir, root_id, problem)) |registry| {
         family.registry.deinit(alloc);
         family.registry = registry;
@@ -570,14 +601,14 @@ fn readRegistry(alloc: Allocator, a: Allocator, root: *io_mod.VerifiedDir, root_
     const bytes = (try readFileIfPresent(a, &subagent, "children.json", child_state.max_state_bytes + 1)) orelse return null;
     return child_state.parseRegistry(alloc, bytes, root_id) catch |err| switch (err) {
         error.OutOfMemory => return err,
-        else => return problem.set("subagent/children.json {s}", .{describe(a, bytes, err)}),
+        else => return problem.set("subagent/children.json {s}", .{try describe(a, bytes, err)}),
     };
 }
 
 /// The children schema 3's relationship index names, read only when the
 /// root has no `children.json`, with v1's own codec. That format keeps no
 /// registry beside it, so v1 itself has no child lines for them. In `a`.
-fn indexedChildren(a: Allocator, root: *io_mod.VerifiedDir, ids: *std.ArrayList([]const u8), problem: *Problem) !void {
+fn indexedChildren(a: Allocator, root: *io_mod.VerifiedDir, ids: *collections.List([]const u8), problem: *Problem) !void {
     var subagent = (try io_mod.openRealDirIfPresent(root, subagent_dir)) orelse return;
     defer subagent.close();
     const index_file = session_child_store.subagent_relationship_index_file;
@@ -851,7 +882,7 @@ fn isConversationMetadata(a: Allocator, bytes: []const u8) Allocator.Error!bool 
 fn readConversation(a: Allocator, locked: *Locked, metadata_bytes: []const u8, member: *Member, problem: *Problem, rules: Rules) !void {
     const metadata = session_codec.decodeSessionMetadata(a, metadata_bytes) catch |err| switch (err) {
         error.OutOfMemory => return err,
-        else => return problem.set("session.json {s}", .{describe(a, metadata_bytes, err)}),
+        else => return problem.set("session.json {s}", .{try describe(a, metadata_bytes, err)}),
     };
     const value = metadata.value;
     if (!std.mem.eql(u8, value.id, locked.id)) return problem.set("session.json names another session", .{});
@@ -919,17 +950,17 @@ const FrameReader = struct {
     id: []const u8,
     problem: *Problem,
     builder: session_log.ConversationTurnBuilder,
-    steps: std.ArrayList(Step) = .empty,
+    steps: collections.List(Step) = .empty,
     /// The seq of each written turn's last frame, for compaction coverage.
-    turn_last_seq: std.ArrayList(u64) = .empty,
+    turn_last_seq: collections.List(u64) = .empty,
     /// Where each written turn's step sits in `steps`.
-    turn_steps: std.ArrayList(usize) = .empty,
+    turn_steps: collections.List(usize) = .empty,
     /// The open turn's events and their seqs, and the compactions inside
     /// it, which go before it (`Compacted.keep_from`).
-    open: std.ArrayList(Event) = .empty,
-    open_seqs: std.ArrayList(u64) = .empty,
+    open: collections.List(Event) = .empty,
+    open_seqs: collections.List(u64) = .empty,
     open_user_seq: ?u64 = null,
-    deferred: std.ArrayList(Step) = .empty,
+    deferred: collections.List(Step) = .empty,
     compactions: usize = 0,
     last_seq: u64 = 0,
     last_ts: u64 = 0,
@@ -1191,8 +1222,8 @@ fn fromState(a: Allocator, locked: *Locked, state: *session_codec.DurableSession
     if (!try state.archive_legacy_recovery(a) and state.recovery_checkpoint != null)
         debug_trace.logf("convert", "action=RecoveryDropped session={s} reason=older_format", .{locked.id});
     _ = try session_log.discardEmptyLegacyFileEvidence(a, state.history);
-    var stored: std.ArrayList(Stored) = .empty;
-    var steps: std.ArrayList(Step) = .empty;
+    var stored: collections.List(Stored) = .empty;
+    var steps: collections.List(Step) = .empty;
     const ts_floor: u64 = member.created_ms;
     var last_ts: u64 = ts_floor;
     for (state.history, 1..) |*turn, number| {
@@ -1246,7 +1277,7 @@ fn requireKeepable(a: Allocator, turn: types.HistoryTurn, file: []const u8, numb
 /// inline result goes to a side file under v1's handle and is marked
 /// truncated, so v1's next load shows its preview wrapped with that handle;
 /// each result gets its preview. In `a`.
-fn storeInline(a: Allocator, execution: *types.ExecutionMemory, stored: *std.ArrayList(Stored)) !void {
+fn storeInline(a: Allocator, execution: *types.ExecutionMemory, stored: *collections.List(Stored)) !void {
     for (execution.tool_steps) |*step| for (step.tool_results) |*result| {
         if (result.output_handle == null) {
             const handle = try result_store.makeHandle(a, result.tool_call_id, result.tool_name, result.output);
@@ -1275,7 +1306,8 @@ fn turnTime(turn: types.HistoryTurn) u64 {
 /// stays. One the oldest format saved as only its file's path is captured
 /// from that file, or left out (D82). In `a`.
 fn withImages(a: Allocator, dir: *io_mod.VerifiedDir, id: []const u8, images: []const types.ImageAttachment, problem: *Problem) ![]types.ImageAttachment {
-    var kept: std.ArrayList(types.ImageAttachment) = try .initCapacity(a, images.len);
+    var kept: collections.List(types.ImageAttachment) = .empty;
+    try kept.ensureTotalCapacity(a, images.len);
     for (images) |source| {
         var image = source;
         if (image.inline_data == null and image.snapshot_path == null) {
@@ -1351,7 +1383,7 @@ const not_content = [_][]const u8{ lock_file, "owner.live", "recovery.asked", "c
 /// top-level files but `not_content`, its registry and its client files.
 pub fn fingerprintOf(a: Allocator, dir: *io_mod.VerifiedDir) ![64]u8 {
     const io = io_mod.getIo();
-    var names: std.ArrayList([]const u8) = .empty;
+    var names: collections.List([]const u8) = .empty;
     var it = dir.dir.iterate();
     while (try it.next(io)) |entry| {
         if (entry.kind != .file) continue;
@@ -1434,7 +1466,7 @@ pub fn emptyTrash(alloc: Allocator, store: *session_store.Store) void {
         return;
     }) orelse return;
     defer trash.close();
-    var names: std.ArrayList([]u8) = .empty;
+    var names: collections.List([]u8) = .empty;
     defer {
         for (names.items) |name| alloc.free(name);
         names.deinit(alloc);
@@ -1471,8 +1503,8 @@ fn readFileIfPresent(a: Allocator, dir: *io_mod.VerifiedDir, name: []const u8, m
 }
 
 /// The reason a file failed to decode, for `Problem`.
-fn describe(a: Allocator, bytes: []const u8, err: anyerror) []const u8 {
-    if (!(std.json.validate(a, bytes) catch false)) return "is not valid JSON";
+fn describe(a: Allocator, bytes: []const u8, err: anyerror) Allocator.Error![]const u8 {
+    if (!try std.json.validate(a, bytes)) return "is not valid JSON";
     return @errorName(err);
 }
 
@@ -1528,6 +1560,42 @@ test "an older turn the current event format cannot keep names its file, turn an
     try std.testing.expectEqualStrings("events.jsonl turn 3 has a prompt that is not valid UTF-8, which the current format can't keep", problem.text());
     const fine: types.HistoryTurn = .{ .assistant = .{ .user = .{ .text = @constCast("fine") }, .assistant = @constCast("answer") } };
     try requireKeepable(arena.allocator(), fine, "events.jsonl", 1, &problem);
+}
+
+test "a v1 child's parent is read only from a JSON string" {
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const Case = struct { id: []const u8, owner: []const u8, parent: ?[]const u8 };
+    const cases = [_]Case{
+        .{ .id = "v1textchild1", .owner = "{\"parent_id\":\"v1parent1\"}", .parent = "v1parent1" },
+        // The same id as an array of numbers, which no fx writes.
+        .{ .id = "v1textchild2", .owner = "{\"parent_id\":[118,49,112,97,114,101,110,116,49]}", .parent = null },
+    };
+    for (cases) |case| {
+        const folder = try alloc.print(".fx/sessions/{s}", .{case.id});
+        defer alloc.free(folder);
+        const subagent = try alloc.print("{s}/subagent", .{folder});
+        defer alloc.free(subagent);
+        try tmp.dir.createDirPath(io, subagent);
+        inline for (.{ .{ "session.json", "{\"subagent_child\":true}" }, .{ "subagent/owner.json", "" } }) |file| {
+            const path = try alloc.print("{s}/{s}", .{ folder, file[0] });
+            defer alloc.free(path);
+            var handle = try tmp.dir.createFile(io, path, .{});
+            defer handle.close(io);
+            try handle.writeStreamingAll(io, if (file[1].len > 0) file[1] else case.owner);
+        }
+    }
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    var store = try session_store.Store.initReadOnlyFromHome(alloc, home, "/");
+    defer store.deinit(alloc);
+    for (cases) |case| {
+        const parent = try parentOf(&store, alloc, case.id);
+        defer if (parent) |value| alloc.free(value);
+        if (case.parent) |want| try std.testing.expectEqualStrings(want, parent.?) else try std.testing.expect(parent == null);
+    }
 }
 
 test "FXC-2254: kindOf, parentOf, and isConversationMetadata return OutOfMemory on parse OOM" {
@@ -1629,6 +1697,7 @@ test "FXC-2450: readMember returns OutOfMemory when validating session.json runs
 
     var problem: Problem = .{};
     var saw_oom = false;
+    var saw_non_oom = false;
     var fail_index: usize = 0;
     while (fail_index < 256) : (fail_index += 1) {
         var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = fail_index });
@@ -1636,12 +1705,64 @@ test "FXC-2450: readMember returns OutOfMemory when validating session.json runs
         if (!failing.has_induced_failure) {
             try std.testing.expectError(error.InvalidSessionFormat, res);
             try std.testing.expectEqualStrings("session.json is not valid JSON", problem.text());
+            saw_non_oom = true;
             break;
         }
         try std.testing.expectError(error.OutOfMemory, res);
         saw_oom = true;
     }
     try std.testing.expect(saw_oom);
+    try std.testing.expect(saw_non_oom);
+}
+
+test "FXC-2589: kindProblem never blames invalid JSON when its JSON check runs out of memory" {
+    const alloc = testing_allocator.no_resize;
+    const io = io_mod.getIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, ".fx/sessions/v1oomkind1");
+    {
+        var file = try tmp.dir.createFile(io, ".fx/sessions/v1oomkind1/session.json", .{});
+        defer file.close(io);
+        // Closed nesting: valid JSON that no format reads, and validate's bit
+        // stack allocates on the way down.
+        const depth = 64;
+        var session: [9 + 2 * depth]u8 = undefined;
+        @memcpy(session[0..7], "{\"pad\":");
+        @memset(session[7 .. 7 + depth], '[');
+        session[7 + depth] = '1';
+        @memset(session[8 + depth .. 8 + 2 * depth], ']');
+        session[8 + 2 * depth] = '}';
+        try file.writeStreamingAll(io, &session);
+    }
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    var store = try session_store.Store.initReadOnlyFromHome(alloc, home, "/");
+    defer store.deinit(alloc);
+
+    var saw_oom = false;
+    var saw_non_oom = false;
+    var fail_index: usize = 0;
+    while (fail_index < 512) : (fail_index += 1) {
+        // The failing allocator wraps the leak-checking one directly, so a leak
+        // in kindProblem on any path fails the test.
+        var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = fail_index });
+        var problem: Problem = .{};
+        try std.testing.expectError(
+            error.InvalidSessionFormat,
+            kindProblem(&store, failing.allocator(), "v1oomkind1", error.InvalidSessionFormat, &problem),
+        );
+        if (!failing.has_induced_failure) {
+            try std.testing.expectEqualStrings("session.json can't be read in any format this fx knows (InvalidSessionFormat)", problem.text());
+            saw_non_oom = true;
+            break;
+        }
+        try std.testing.expect(std.mem.find(u8, problem.text(), "not valid JSON") == null);
+        try std.testing.expect(std.mem.find(u8, problem.text(), "OutOfMemory") != null);
+        saw_oom = true;
+    }
+    try std.testing.expect(saw_oom);
+    try std.testing.expect(saw_non_oom);
 }
 
 test "FXC-2450: FrameReader.frame returns OutOfMemory when event validation runs out of memory" {
@@ -1655,6 +1776,7 @@ test "FXC-2450: FrameReader.frame returns OutOfMemory when event validation runs
     const line = "{\"pad\":[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[1";
 
     var saw_oom = false;
+    var saw_non_oom = false;
     var fail_index: usize = 0;
     while (fail_index < 128) : (fail_index += 1) {
         var failing = std.testing.FailingAllocator.init(arena.allocator(), .{ .fail_index = fail_index });
@@ -1670,12 +1792,87 @@ test "FXC-2450: FrameReader.frame returns OutOfMemory when event validation runs
         if (!failing.has_induced_failure) {
             try std.testing.expectError(error.InvalidSessionFormat, res);
             try std.testing.expectEqualStrings("events.jsonl line 1 is not valid JSON", problem.text());
+            saw_non_oom = true;
             break;
         }
         try std.testing.expectError(error.OutOfMemory, res);
         saw_oom = true;
     }
     try std.testing.expect(saw_oom);
+    try std.testing.expect(saw_non_oom);
+}
+
+test "FXC-2450: FrameReader.frame names valid JSON that is not an event, and runs out of memory cleanly" {
+    const alloc = testing_allocator.no_resize;
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    var problem: Problem = .{};
+    var dir: io_mod.VerifiedDir = undefined;
+    // Closed nesting of 64 arrays: valid JSON with no event fields, and std.json.validate allocates its bitstack.
+    const depth = 64;
+    var line: [9 + 2 * depth]u8 = undefined;
+    @memcpy(line[0..7], "{\"pad\":");
+    @memset(line[7 .. 7 + depth], '[');
+    line[7 + depth] = '1';
+    @memset(line[8 + depth .. 8 + 2 * depth], ']');
+    line[8 + 2 * depth] = '}';
+
+    var saw_oom = false;
+    var saw_non_oom = false;
+    var fail_index: usize = 0;
+    while (fail_index < 512) : (fail_index += 1) {
+        var failing = std.testing.FailingAllocator.init(arena.allocator(), .{ .fail_index = fail_index });
+        var reader = FrameReader{
+            .arena = failing.allocator(),
+            .dir = &dir,
+            .id = "v1oomframe2",
+            .problem = &problem,
+            .builder = undefined,
+            .line = 1,
+        };
+        const res = reader.frame(&line);
+        if (!failing.has_induced_failure) {
+            try std.testing.expectError(error.InvalidSessionFormat, res);
+            try std.testing.expectEqualStrings("events.jsonl line 1 is not a valid event", problem.text());
+            saw_non_oom = true;
+            break;
+        }
+        try std.testing.expectError(error.OutOfMemory, res);
+        saw_oom = true;
+    }
+    try std.testing.expect(saw_oom);
+    try std.testing.expect(saw_non_oom);
+}
+
+test "FXC-2575: describe returns OutOfMemory when the JSON check runs out of memory" {
+    const alloc = testing_allocator.no_resize;
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    // Closed nesting of 64 arrays: valid JSON, and std.json.validate allocates its bitstack.
+    const depth = 64;
+    var bytes: [9 + 2 * depth]u8 = undefined;
+    @memcpy(bytes[0..7], "{\"pad\":");
+    @memset(bytes[7 .. 7 + depth], '[');
+    bytes[7 + depth] = '1';
+    @memset(bytes[8 + depth .. 8 + 2 * depth], ']');
+    bytes[8 + 2 * depth] = '}';
+
+    var saw_oom = false;
+    var saw_non_oom = false;
+    var fail_index: usize = 0;
+    while (fail_index < 512) : (fail_index += 1) {
+        var failing = std.testing.FailingAllocator.init(arena.allocator(), .{ .fail_index = fail_index });
+        const res: anyerror![]const u8 = describe(failing.allocator(), &bytes, error.InvalidSessionFormat);
+        if (!failing.has_induced_failure) {
+            try std.testing.expectEqualStrings("InvalidSessionFormat", try res);
+            saw_non_oom = true;
+            break;
+        }
+        try std.testing.expectError(error.OutOfMemory, res);
+        saw_oom = true;
+    }
+    try std.testing.expect(saw_oom);
+    try std.testing.expect(saw_non_oom);
 }
 
 /// Fails only the allocation at `target`, so a later allocation cannot hide
@@ -1806,4 +2003,183 @@ test "FXC-2254: strayChildren returns OutOfMemory when parent kindOf fails with 
         }
     }
     try std.testing.expect(saw_oom);
+}
+
+test "hasFolder distinguishes absent v1 folders from non-directory profile paths" {
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+
+    // Missing `.fx` directory -> false.
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+        defer alloc.free(home);
+        try std.testing.expectEqual(false, try hasFolder(home, "v1-session-id"));
+    }
+
+    // `.fx` itself replaced by a regular file -> error.NotDir.
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var file = try tmp.dir.createFile(io, ".fx", .{});
+        file.close(io);
+        const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+        defer alloc.free(home);
+        try std.testing.expectError(error.NotDir, hasFolder(home, "v1-session-id"));
+    }
+
+    // `.fx/sessions` replaced by a regular file -> error.NotDir.
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try tmp.dir.createDirPath(io, ".fx");
+        var file = try tmp.dir.createFile(io, ".fx/sessions", .{});
+        file.close(io);
+        const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+        defer alloc.free(home);
+        try std.testing.expectError(error.NotDir, hasFolder(home, "v1-session-id"));
+    }
+
+    // `.fx/sessions` present without id -> false; with id -> true.
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try tmp.dir.createDirPath(io, ".fx/sessions");
+        const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+        defer alloc.free(home);
+        try std.testing.expectEqual(false, try hasFolder(home, "v1-session-id"));
+
+        try tmp.dir.createDirPath(io, ".fx/sessions/v1-session-id");
+        try std.testing.expectEqual(true, try hasFolder(home, "v1-session-id"));
+    }
+}
+
+test "listRoots ends as cancelled when the caller has already stopped" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, ".fx/sessions/one");
+    try tmp.dir.createDirPath(std.testing.io, ".fx/sessions/two");
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ home, "roots-cancel.log" });
+    defer alloc.free(trace_path);
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTest(alloc, trace_path);
+
+    var cancel = std.atomic.Value(bool).init(true);
+    try std.testing.expectError(error.Cancelled, listRoots(alloc, home, null, &cancel));
+    debug_trace.shutdown();
+
+    var file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), trace_path, .{});
+    defer file.close(io_mod.getIo());
+    const trace = try io_mod.readFileToEnd(alloc, &file, 65536);
+    defer alloc.free(trace);
+    // The stop is said out loud, so a closed menu leaves a record.
+    try std.testing.expect(std.mem.find(u8, trace, "session catalog cache cancelled read=0") != null);
+}
+
+const StopProbe = struct {
+    hit: bool = true,
+    fn requested(context: *anyopaque) bool {
+        const self: *@This() = @ptrCast(@alignCast(context));
+        return self.hit;
+    }
+};
+
+const StopHandle = struct {
+    context: *anyopaque,
+    requested: *const fn (*anyopaque) bool,
+};
+
+fn tracedHome(alloc: Allocator, tmp: *std.testing.TmpDir) !struct { home: []u8, path: []u8 } {
+    try tmp.dir.createDirPath(std.testing.io, ".fx/sessions/one");
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    errdefer alloc.free(home);
+    const path = try std.Io.Dir.path.join(alloc, &.{ home, "stop.log" });
+    errdefer alloc.free(path);
+    debug_trace.resetForTest();
+    try debug_trace.configureForTest(alloc, path);
+    return .{ .home = home, .path = path };
+}
+
+fn tracedLog(alloc: Allocator, path: []const u8) ![]u8 {
+    debug_trace.shutdown();
+    var file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), path, .{});
+    defer file.close(io_mod.getIo());
+    return io_mod.readFileToEnd(alloc, &file, 65536);
+}
+
+test "a root walk that stops says which session it reached" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const traced = try tracedHome(alloc, &tmp);
+    defer alloc.free(traced.home);
+    defer alloc.free(traced.path);
+    defer debug_trace.resetForTest();
+
+    var probe = StopProbe{};
+    const stop: ?StopHandle = .{ .context = &probe, .requested = StopProbe.requested };
+    var complete = true;
+    const roots = try rootIdsUntil(alloc, traced.home, stop, &complete);
+    defer {
+        for (roots) |root| root.deinit(alloc);
+        alloc.free(roots);
+    }
+    try std.testing.expect(!complete);
+
+    const trace = try tracedLog(alloc, traced.path);
+    defer alloc.free(trace);
+    try std.testing.expect(std.mem.find(u8, trace, "action=ScanCancelled session=one scan=roots") != null);
+}
+
+test "a stray walk that stops says which session it reached" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const traced = try tracedHome(alloc, &tmp);
+    defer alloc.free(traced.home);
+    defer alloc.free(traced.path);
+    defer debug_trace.resetForTest();
+
+    var probe = StopProbe{};
+    const stop: ?StopHandle = .{ .context = &probe, .requested = StopProbe.requested };
+    var complete = true;
+    const strays = try strayChildren(alloc, traced.home, stop, &complete);
+    defer {
+        for (strays) |stray| stray.deinit(alloc);
+        alloc.free(strays);
+    }
+    try std.testing.expect(!complete);
+
+    const trace = try tracedLog(alloc, traced.path);
+    defer alloc.free(trace);
+    try std.testing.expect(std.mem.find(u8, trace, "action=ScanCancelled session=one scan=strays") != null);
+}
+
+test "listing an unreadable session stops when the caller says so, and says why" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const traced = try tracedHome(alloc, &tmp);
+    defer alloc.free(traced.home);
+    defer alloc.free(traced.path);
+    defer debug_trace.resetForTest();
+
+    var store = try session_store.Store.initReadOnlyFromHome(alloc, traced.home, "/");
+    defer store.deinit(alloc);
+    var catalog: session_catalog_cache.ActionableSessionCatalog = .{};
+    defer catalog.deinit(alloc);
+    try catalog.invalid_ids.append(alloc, try alloc.dupe(u8, "one"));
+
+    var cancel = std.atomic.Value(bool).init(true);
+    try std.testing.expectError(error.Cancelled, appendUnreadableRoots(&store, alloc, &catalog, &cancel));
+
+    const trace = try tracedLog(alloc, traced.path);
+    defer alloc.free(trace);
+    try std.testing.expect(std.mem.find(u8, trace, "action=ListUnreadableCancelled session=one") != null);
 }

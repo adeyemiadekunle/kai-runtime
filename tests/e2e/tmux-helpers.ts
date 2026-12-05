@@ -17,6 +17,7 @@ import {
   FX_BIN,
   REPO_ROOT,
 } from "../evals/eval-helpers";
+import { endPending, untilStopped } from "./fixtures/held-replies";
 
 // A pane inherits the tmux server's environment, which a developer's shell
 // may have filled, so a test's tmux launch drops the same names as every
@@ -29,11 +30,11 @@ export const FAKE_GATEWAY_MODEL = "openai/gpt-5";
 const TMUX_CAPTURE_MAX_BUFFER = 32 * 1024 * 1024;
 const TMUX_HEX_CHUNK_BYTES = 256;
 const COMPOSER_LINE = /^[ \t]*(?:┃|❯|>)(?:[ \t]|$)/;
-const MIRRORED_ENV_KEYS = [
+/// Names a pane takes from this process when the test does not set them.
+/// A name on `DEFAULT_UNSET_ENV_KEYS` never belongs here.
+export const MIRRORED_ENV_KEYS = [
   "FX_GATEWAY_BASE_URL",
   "FX_GATEWAY_CHAT_URL",
-  "FX_MAX_AGENT_STEPS",
-  "FX_MODEL",
 ] as const;
 
 export function canonicalSubagentIdForStore(childId: string): string {
@@ -191,22 +192,22 @@ const LIVE_TURN_STATUS_ROW =
   /^(?:•\s+|\s*)(?:Thinking|Generating|Running|Compacting \d+%|Stopping compaction)(?: \(|…|[ \t]*$)/m;
 // Fixed-prefix recovery statuses from `src/core/recovery/recovery.zig`.
 const LIVE_TURN_RECOVERY_ROWS = [
-  /^(?:•\s+|\s*)(?:Conversation too long ·(?:\s+(?:compacting|retrying)|[ \t]*$)|Resuming the interrupted\b|Signed in · retrying\b|Retrying · (?:retrying|attempt)\b|Retrying without the effort\b|Blocked by the content filter(?:\s+·|[ \t]*$)|(?:Offline|Connection lost|Unreadable reply|Gateway error|Rate limited) · retrying\b|Gateway refused the login ·(?:\s+retrying|[ \t]*$))/m,
-  /^⚠ (?:Offline · next try\b|(?:Connection lost|Unreadable reply|Gateway error|Rate limited|Conversation too long|Retrying) · next\b|Gateway refused the login ·(?: next\b|[ \t]*$)|Sign-in expired · waiting\b)/m,
+  /^(?:•\s+|\s*)(?:Conversation too long ·(?:\s+(?:compacting|retrying)|[ \t]*$)|Resuming the interrupted\b|Signed in · retrying\b|Retrying (?:· retrying\b|\(try \d+\))|Retrying without the effort\b|Blocked by the content filter(?:\s+·|[ \t]*$)|(?:Offline|Connection lost|Unreadable reply|Gateway error|Rate limited) · retrying\b|Gateway refused the login ·(?:\s+retrying|[ \t]*$))/m,
+  /^⚠ (?:(?:Offline|Connection lost|Unreadable reply|Gateway error|Rate limited|Conversation too long|Retrying) · retrying\b|Gateway refused the login ·(?: retrying\b|[ \t]*$)|Sign-in expired · waiting\b)/m,
 ];
 
-// The cause-text rules read only the status row just above the composer box, never transcript reply text. fx wraps that row to at most `max_static_status_activity_rows` lines (src/ui/transcript/shimmer_runtime.zig).
+// The cause-text rules read only the status row just above the composer box, never transcript reply text. fx wraps that row to at most `max_static_status_activity_rows` lines (src/ui/footer/render_input.zig).
 const MAX_STATUS_ROW_LINES = 3;
 // A steering message that waits for the next turn boundary sits between the status row and the composer (src/ui/footer/input_presentation.zig).
 const STEERING_BANNER_LINE = /^┋(?: |$)/;
 // Live endings of a `Failure.cause_text` row, from `waitingStatus` and `retryingStatus` in src/core/recovery/recovery.zig.
 const LIVE_CAUSE_ROW_ENDINGS = [
-  /· next try in \d+/,
-  /\bin \d+(?:s|m(?: \d+s)?|h(?: \d+m)?) · attempt \d+/,
-  /· retrying · attempt \d+/,
+  /· retrying in \d+/,
+  /\bin \d+(?:s|m(?: \d+s)?|h(?: \d+m)?) \(try \d+\)/,
+  /· retrying \(try \d+\)/,
 ];
 // A retrying row clips its end, so only the start of the expired-wait cause shows (`expiredWaitCause` in src/core/agent/stream_provider.zig).
-const LIVE_EXPIRED_WAIT_START = /^(?:• |  )(?:\.\.\.)?[A-Za-z][A-Za-z0-9_-]* did not send a(?:\s*first|\.\.\.|\s*$)/;
+const LIVE_EXPIRED_WAIT_START = /^(?:• |  )[A-Za-z][A-Za-z0-9_-]* did not send a(?:\s*first|\.\.\.|\s*$)/;
 // Rows that end the turn: the expired-wait diagnostic and the stopped row.
 const TERMINAL_CAUSE_ROW = /\bin settings\b|stopped after \d+ attempt/;
 
@@ -607,85 +608,96 @@ function serveFakeGateway(
   const titleRequests: Array<{ body: string; headers: Headers }> = [];
   const titleResponses = [...(options.titleResponses ?? [])];
   const modelRequests: FakeGatewayModelRequest[] = [];
+  // The client port of each completion request. Requests on one TCP
+  // connection share its port, so the distinct ports count the connections
+  // that carried completions.
+  const completionPorts = new Set<number>();
+  // The replies still out, each with a way to end it. `stop()` ends them, so a
+  // reply the test held and never released does not stay parked (RULES.md R3.9).
+  // A reply leaves the set as soon as it settles, so finished replies are not kept.
+  const pending = new Set<() => void>();
+  const handle = async (req: Request): Promise<Response> => {
+    if (new URL(req.url).pathname === "/coding-agent/v1/models") {
+      modelRequests.push({ headers: new Headers(req.headers), url: req.url });
+      const models = typeof options.models === "function"
+        ? await options.models(req)
+        : options.models;
+      if (models instanceof Response) return models;
+      return Response.json({
+        data: models ?? [{
+          id: FAKE_GATEWAY_MODEL,
+          type: "language",
+          tags: ["tool-use"],
+        }],
+      });
+    }
+    if (req.method === "GET" && options.usage) {
+      const answer = await options.usage(new URL(req.url), req);
+      if (answer) return answer;
+    }
+    if (
+      req.method === "POST" &&
+      new URL(req.url).pathname === "/v4/ai/evaluation-model"
+    ) {
+      evaluationRequests.push({
+        body: await req.text(),
+        headers: new Headers(req.headers),
+      });
+      // Mirrors the real AI Gateway evaluation-model envelope: camelCase
+      // usage and confidence under providerMetadata.typesafe.
+      const evaluationResponse = options.evaluationResponse ??
+        Response.json({
+          answers: {
+            decision: {
+              type: "choice",
+              choice: "clear",
+              probabilities: { clear: 0.99, caution: 0.01 },
+            },
+          },
+          rounding: { probabilityDecimals: 2, scoreDecimals: 2 },
+          usage: { inputTokens: 100, outputTokens: 10 },
+          warnings: [],
+          providerMetadata: {
+            typesafe: { confidence: { decision: 0.97 } },
+          },
+        });
+      return typeof evaluationResponse === "function"
+        ? await evaluationResponse(evaluationRequests[evaluationRequests.length - 1].body)
+        : evaluationResponse;
+    }
+    if (req.method !== "POST") return new Response("not found", { status: 404 });
+    const body = await req.text();
+    const headers = new Headers(req.headers);
+    if (body.includes("\"permission_decision\"")) {
+      const confirmation = confirmations.replay(body);
+      if (confirmation) {
+        confirmationRequests.push({ body, headers });
+        return confirmation;
+      }
+      classifierRequests.push({ body, headers });
+      const next = classifierResponses.shift();
+      const response = next
+        ? typeof next === "function" ? await next(body) : next
+        : options.classifierDecision === "caution"
+          ? fakeGatewayHeldDecision()(body)
+          : fakeGatewayPermissionDecision("clear");
+      return confirmations.record(body, response);
+    }
+    if (body.includes(TITLE_GENERATION_MARKER)) {
+      titleRequests.push({ body, headers });
+      const next = titleResponses.shift();
+      if (next) return typeof next === "function" ? await next(body, headers) : next;
+      return fakeGatewayTitleDefault();
+    }
+    requests.push({ body, headers });
+    const port = server.requestIP(req)?.port;
+    if (port !== undefined) completionPorts.add(port);
+    return nextCompletion(body);
+  };
   const server = Bun.serve({
     port: 0,
     idleTimeout: 0,
-    async fetch(req) {
-      if (new URL(req.url).pathname === "/coding-agent/v1/models") {
-        modelRequests.push({ headers: new Headers(req.headers), url: req.url });
-        const models = typeof options.models === "function"
-          ? await options.models(req)
-          : options.models;
-        if (models instanceof Response) return models;
-        return Response.json({
-          data: models ?? [{
-            id: FAKE_GATEWAY_MODEL,
-            type: "language",
-            tags: ["tool-use"],
-          }],
-        });
-      }
-      if (req.method === "GET" && options.usage) {
-        const answer = await options.usage(new URL(req.url), req);
-        if (answer) return answer;
-      }
-      if (
-        req.method === "POST" &&
-        new URL(req.url).pathname === "/v4/ai/evaluation-model"
-      ) {
-        evaluationRequests.push({
-          body: await req.text(),
-          headers: new Headers(req.headers),
-        });
-        // Mirrors the real AI Gateway evaluation-model envelope: camelCase
-        // usage and confidence under providerMetadata.typesafe.
-        const evaluationResponse = options.evaluationResponse ??
-          Response.json({
-            answers: {
-              decision: {
-                type: "choice",
-                choice: "clear",
-                probabilities: { clear: 0.99, caution: 0.01 },
-              },
-            },
-            rounding: { probabilityDecimals: 2, scoreDecimals: 2 },
-            usage: { inputTokens: 100, outputTokens: 10 },
-            warnings: [],
-            providerMetadata: {
-              typesafe: { confidence: { decision: 0.97 } },
-            },
-          });
-        return typeof evaluationResponse === "function"
-          ? await evaluationResponse(evaluationRequests[evaluationRequests.length - 1].body)
-          : evaluationResponse;
-      }
-      if (req.method !== "POST") return new Response("not found", { status: 404 });
-      const body = await req.text();
-      const headers = new Headers(req.headers);
-      if (body.includes("\"permission_decision\"")) {
-        const confirmation = confirmations.replay(body);
-        if (confirmation) {
-          confirmationRequests.push({ body, headers });
-          return confirmation;
-        }
-        classifierRequests.push({ body, headers });
-        const next = classifierResponses.shift();
-        const response = next
-          ? typeof next === "function" ? await next(body) : next
-          : options.classifierDecision === "caution"
-            ? fakeGatewayHeldDecision()(body)
-            : fakeGatewayPermissionDecision("clear");
-        return confirmations.record(body, response);
-      }
-      if (body.includes(TITLE_GENERATION_MARKER)) {
-        titleRequests.push({ body, headers });
-        const next = titleResponses.shift();
-        if (next) return typeof next === "function" ? await next(body, headers) : next;
-        return fakeGatewayTitleDefault();
-      }
-      requests.push({ body, headers });
-      return nextCompletion(body);
-    },
+    fetch: (req) => untilStopped(pending, handle(req), "fake gateway stopped"),
   });
   return {
     baseUrl: `http://127.0.0.1:${server.port}`,
@@ -699,8 +711,19 @@ function serveFakeGateway(
     requestCount() {
       return requests.length;
     },
+    // How many TCP connections carried the completion requests.
+    completionConnectionCount() {
+      return completionPorts.size;
+    },
+    // How many replies are still out: held by a test, or not sent yet.
+    heldReplyCount() {
+      return pending.size;
+    },
+    // `server.stop(true)` closes every connection at once, so fx sees a closed
+    // connection as before, and the replies ended here go nowhere.
     stop() {
       server.stop(true);
+      endPending(pending);
     },
   };
 }
@@ -849,16 +872,126 @@ ${relaunchExports}exec ${shellQuote(FX_BIN)} "$@"
 // test run ends, even when a timed-out test's body is still waiting.
 const liveSessions = new Set<TmuxSession>();
 
+/// Builds the `tmux new-session` command, credential `-e` flags, and private
+/// launcher script for a pane. Non-credential env overrides and unsets live in
+/// `launchScript` instead of `tmuxCommand`, so large environments (such as a
+/// runner's full `process.env` passed through `fxChildEnv`) never exceed
+/// tmux's 16 KiB `MAX_IMSGSIZE` command limit. Credentials stay in
+/// `sessionEnvArgs` (`-e KEY=VALUE`) only and never appear in `launchScript`
+/// or `tmuxCommand`.
+export function buildTmuxLaunchCommand(opts: {
+  cmd: string;
+  cwd: string;
+  env: Record<string, string | undefined>;
+  stderrPath?: string;
+  exitStatusPath: string;
+  launchScriptPath: string;
+  startGate?: string;
+  inheritedEnv?: Record<string, string | undefined>;
+}): {
+  sessionEnvArgs: string[];
+  launchScript: string;
+  tmuxCommand: string;
+} {
+  const env = localCreditsEnv(opts.env);
+  const inherited = opts.inheritedEnv ?? process.env;
+  const authEnvKeys = new Set<string>(CREDENTIAL_ENV_KEYS);
+  const unsetArgs = Object.entries(env).flatMap(([key, value]) =>
+    value === undefined ? ["-u", shellQuote(key)] : []
+  );
+  const defaultUnsetArgs = DEFAULT_UNSET_ENV_KEYS.flatMap((key) =>
+    Object.prototype.hasOwnProperty.call(env, key) ? [] : ["-u", shellQuote(key)]
+  );
+  const assignmentArgs = Object.entries(env).flatMap(([key, value]) =>
+    value === undefined || authEnvKeys.has(key) ? [] : [shellQuote(`${key}=${value}`)]
+  );
+  const sessionEnvArgs = Object.entries(env).flatMap(([key, value]) =>
+    value === undefined || !authEnvKeys.has(key) ? [] : ["-e", `${key}=${value}`]
+  );
+  const mirroredEnv = MIRRORED_ENV_KEYS.flatMap((key) =>
+    Object.prototype.hasOwnProperty.call(env, key)
+      ? []
+      : [[key, inherited[key]] as const]
+  );
+  const mirroredUnsetArgs = mirroredEnv.flatMap(([key, value]) =>
+    value === undefined ? ["-u", shellQuote(key)] : []
+  );
+  const mirroredAssignmentArgs = mirroredEnv.flatMap(([key, value]) =>
+    value === undefined ? [] : [shellQuote(`${key}=${value}`)]
+  );
+  const defaultArgs = [
+    ["FX_DISABLE_KEYCHAIN", "1"],
+    ["FX_TEST_SKIP_ONBOARDING", "1"],
+    ["FX_SOUND", "0"],
+    // fx panics if it makes a network request on the input loop.
+    ["FX_TEST_INPUT_LOOP_NETWORK_GUARD", "1"],
+  ].flatMap(([key, value]) =>
+    Object.prototype.hasOwnProperty.call(env, key) ? [] : [shellQuote(`${key}=${value}`)]
+  );
+  const envArgs = [
+    ...unsetArgs,
+    ...mirroredUnsetArgs,
+    ...defaultUnsetArgs,
+    ...defaultArgs,
+    ...mirroredAssignmentArgs,
+    ...assignmentArgs,
+  ];
+  const envStr = envArgs.length > 0 ? `/usr/bin/env ${envArgs.join(" ")}` : "";
+  const command = envStr ? `${envStr} ${opts.cmd}` : opts.cmd;
+  // Match buildObservedCommand's prior behavior: omit `exec` when stderrPath is
+  // unset so compound commands with `;` (e.g. `fx logout ...; echo ...; sleep 60`)
+  // still run their trailing statements.
+  const launchScript = opts.stderrPath ? `exec ${command}\n` : `${command}\n`;
+  const observedCmd = buildObservedCommand(
+    `/bin/sh ${shellQuote(opts.launchScriptPath)}`,
+    opts.stderrPath,
+    opts.exitStatusPath,
+    opts.cwd,
+  );
+  const tmuxCommand = opts.startGate
+    ? `tmux wait-for ${shellQuote(opts.startGate)} && exec ${observedCmd}`
+    : observedCmd;
+  return { sessionEnvArgs, launchScript, tmuxCommand };
+}
+
 export class TmuxSession {
   readonly name: string;
   private readonly socketName?: string;
   private readonly exitStatusPath: string;
+  private readonly launchScriptPath: string;
+  private readonly stderrPath?: string;
   private killed = false;
 
-  private constructor(name: string, exitStatusPath: string, socketName?: string) {
+  private constructor(
+    name: string,
+    exitStatusPath: string,
+    launchScriptPath: string,
+    socketName?: string,
+    stderrPath?: string,
+  ) {
     this.name = name;
     this.exitStatusPath = exitStatusPath;
+    this.launchScriptPath = launchScriptPath;
     this.socketName = socketName;
+    this.stderrPath = stderrPath;
+  }
+
+  /** Why a wait saw nothing: when the session is gone, the program's exit status and the end of its stderr. */
+  private endedNote(): string {
+    if (this.isAlive()) return "";
+    let status = "not recorded";
+    try {
+      status = readFileSync(this.exitStatusPath, "utf8").trim() || status;
+    } catch {}
+    let stderrTail = "";
+    if (this.stderrPath) {
+      try {
+        const stderr = readFileSync(this.stderrPath);
+        stderrTail = stderr.subarray(Math.max(0, stderr.length - 2000)).toString("utf8");
+      } catch {}
+    }
+    return `\nThe tmux session has ended; its program's exit status: ${status}.` +
+      (this.stderrPath ? `\nIts stderr (last 2000 bytes):\n${stderrTail}` : "");
   }
 
   static async create(opts?: {
@@ -887,7 +1020,6 @@ export class TmuxSession {
       isolated = false,
       socketName,
     } = opts ?? {};
-    const env = localCreditsEnv(requestedEnv);
 
     if (
       minimumHistoryLines !== undefined &&
@@ -905,57 +1037,20 @@ export class TmuxSession {
       : undefined);
     const startGate = `${name}-start`;
     const exitStatusPath = join(tmpdir(), `${name}.exit-status`);
+    const launchScriptPath = join(tmpdir(), `${name}.launch.sh`);
     rmSync(exitStatusPath, { force: true });
+    rmSync(launchScriptPath, { force: true });
 
-    const authEnvKeys = new Set<string>(CREDENTIAL_ENV_KEYS);
-    const unsetArgs = Object.entries(env).flatMap(([key, value]) =>
-      value === undefined ? ["-u", shellQuote(key)] : []
-    );
-    const defaultUnsetArgs = DEFAULT_UNSET_ENV_KEYS.flatMap((key) =>
-      Object.prototype.hasOwnProperty.call(env, key) ? [] : ["-u", shellQuote(key)]
-    );
-    const assignmentArgs = Object.entries(env).flatMap(([key, value]) =>
-      value === undefined || authEnvKeys.has(key) ? [] : [shellQuote(`${key}=${value}`)]
-    );
-    const sessionEnvArgs = Object.entries(env).flatMap(([key, value]) =>
-      value === undefined || !authEnvKeys.has(key) ? [] : ["-e", `${key}=${value}`]
-    );
-    const mirroredEnv = MIRRORED_ENV_KEYS.flatMap((key) =>
-      Object.prototype.hasOwnProperty.call(env, key)
-        ? []
-        : [[key, process.env[key]] as const]
-    );
-    const mirroredUnsetArgs = mirroredEnv.flatMap(([key, value]) =>
-      value === undefined ? ["-u", shellQuote(key)] : []
-    );
-    const mirroredAssignmentArgs = mirroredEnv.flatMap(([key, value]) =>
-      value === undefined ? [] : [shellQuote(`${key}=${value}`)]
-    );
-    const defaultArgs = [
-      ["FX_DISABLE_KEYCHAIN", "1"],
-      ["FX_TEST_SKIP_ONBOARDING", "1"],
-      ["FX_SOUND", "0"],
-      // fx panics if it makes a network request on the input loop.
-      ["FX_TEST_INPUT_LOOP_NETWORK_GUARD", "1"],
-    ].flatMap(([key, value]) =>
-      Object.prototype.hasOwnProperty.call(env, key) ? [] : [shellQuote(`${key}=${value}`)]
-    );
-    const envArgs = [
-      ...unsetArgs,
-      ...mirroredUnsetArgs,
-      ...defaultUnsetArgs,
-      ...defaultArgs,
-      ...mirroredAssignmentArgs,
-      ...assignmentArgs,
-    ];
-    const envStr = envArgs.length > 0 ? `/usr/bin/env ${envArgs.join(" ")}` : "";
-    const command = envStr ? `${envStr} ${cmd}` : cmd;
-    const observedCmd = buildObservedCommand(
-      command,
+    const gatedLaunch = remainOnExit || minimumHistoryLines !== undefined;
+    const { sessionEnvArgs, launchScript, tmuxCommand } = buildTmuxLaunchCommand({
+      cmd,
+      cwd,
+      env: requestedEnv,
       stderrPath,
       exitStatusPath,
-      cwd,
-    );
+      launchScriptPath,
+      startGate: gatedLaunch ? startGate : undefined,
+    });
     const processEnv = {
       ...process.env,
       FX_DISABLE_KEYCHAIN: "1",
@@ -963,10 +1058,6 @@ export class TmuxSession {
     };
     for (const key of DEFAULT_UNSET_ENV_KEYS) delete processEnv[key];
 
-    const gatedLaunch = remainOnExit || minimumHistoryLines !== undefined;
-    const tmuxCommand = gatedLaunch
-      ? `tmux wait-for ${shellQuote(startGate)} && exec ${observedCmd}`
-      : observedCmd;
     const tmuxPrefix = [...(resolvedSocketName ? ["-L", resolvedSocketName] : []), ...TMUX_NO_CONFIG];
     const setupSessionName = `${name}-setup`;
     const killSetupSession = () => {
@@ -1043,6 +1134,7 @@ export class TmuxSession {
         "-t",
         setupSessionName,
       ];
+    writeFileSync(launchScriptPath, launchScript, { mode: 0o600 });
     try {
       execFileSync(
         "tmux",
@@ -1092,9 +1184,16 @@ export class TmuxSession {
         }
       }
       rmSync(exitStatusPath, { force: true });
+      rmSync(launchScriptPath, { force: true });
       throw err;
     }
-    const session = new TmuxSession(name, exitStatusPath, resolvedSocketName);
+    const session = new TmuxSession(
+      name,
+      exitStatusPath,
+      launchScriptPath,
+      resolvedSocketName,
+      stderrPath,
+    );
     liveSessions.add(session);
     try {
       for (const key of CREDENTIAL_ENV_KEYS) {
@@ -1467,7 +1566,8 @@ export class TmuxSession {
         });
       } catch {}
       const child = parseSingleChildPid(children, parent);
-      if (!processCommandLine(child).includes(this.exitStatusPath)) return child;
+      const childCmd = processCommandLine(child);
+      if (!childCmd.includes(this.exitStatusPath) && !childCmd.includes(this.launchScriptPath)) return child;
       parent = child;
     }
     throw new Error(`no command process under tmux pane ${this.panePid()}`);
@@ -1557,7 +1657,15 @@ export class TmuxSession {
     let lastObserved: { row: number; col: number } | null = null;
     let stableMatches = 0;
     while (Date.now() - start < timeoutMs) {
-      const position = this.cursorPosition();
+      let position: { row: number; col: number };
+      try {
+        position = this.cursorPosition();
+      } catch (err) {
+        // tmux cannot read the cursor of a session that has ended; say why.
+        const note = this.endedNote();
+        if (!note) throw err;
+        throw new Error(`Cannot read the cursor in ${this.name}; last=${JSON.stringify(lastObserved)}${note}`);
+      }
       lastObserved = position;
       const key = `${position.row}:${position.col}`;
       if (predicate(position)) {
@@ -1571,7 +1679,7 @@ export class TmuxSession {
       await sleep(25);
     }
     throw new Error(
-      `Timed out waiting for cursor predicate in ${this.name}; last=${JSON.stringify(lastObserved)}`,
+      `Timed out waiting for cursor predicate in ${this.name}; last=${JSON.stringify(lastObserved)}${this.endedNote()}`,
     );
   }
 
@@ -1588,7 +1696,7 @@ export class TmuxSession {
       await sleep(25);
     }
     throw new Error(
-      `Timed out waiting for pane predicate in ${this.name}.\nLast pane:\n${lastPane}`,
+      `Timed out waiting for pane predicate in ${this.name}.\nLast pane:\n${lastPane}${this.endedNote()}`,
     );
   }
 
@@ -1610,7 +1718,7 @@ export class TmuxSession {
       await sleep(25);
     }
     throw new Error(
-      `Timed out waiting for stable terminal grid.\nExpected:\n${expected.join("\n")}\nActual:\n${latest.join("\n")}`,
+      `Timed out waiting for stable terminal grid.\nExpected:\n${expected.join("\n")}\nActual:\n${latest.join("\n")}${this.endedNote()}`,
     );
   }
 
@@ -1663,7 +1771,7 @@ export class TmuxSession {
       await sleep(25);
     }
     throw new Error(
-      `Timed out waiting for stable composer in ${this.name}.\nLast pane:\n${lastPane}`,
+      `Timed out waiting for stable composer in ${this.name}.\nLast pane:\n${lastPane}${this.endedNote()}`,
     );
   }
 
@@ -1693,7 +1801,7 @@ export class TmuxSession {
       await sleep(25);
     }
     throw new Error(
-      `Timed out waiting for stable scrollback in ${this.name}.\nLast scrollback:\n${lastScrollback}`,
+      `Timed out waiting for stable scrollback in ${this.name}.\nLast scrollback:\n${lastScrollback}${this.endedNote()}`,
     );
   }
 
@@ -1743,6 +1851,7 @@ export class TmuxSession {
       }
     }
     rmSync(this.exitStatusPath, { force: true });
+    rmSync(this.launchScriptPath, { force: true });
   }
 
   /// Closes the session's pane, as a closed terminal window does: tmux hangs

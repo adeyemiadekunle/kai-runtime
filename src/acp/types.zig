@@ -1,4 +1,5 @@
 const std = @import("std");
+const text_utils = @import("../core/shared/text_utils.zig");
 const build_options = @import("build_options");
 const jsonrpc = @import("jsonrpc.zig");
 const core_types = @import("../core/shared/types.zig");
@@ -203,7 +204,7 @@ pub fn writeUserImageChunk(
     try w.writeAll("{\"sessionUpdate\":\"user_message_chunk\",\"messageId\":");
     try writeJsonStr(message_id, w);
     try w.writeAll(",\"content\":{\"type\":\"image\",\"data\":\"");
-    try std.base64.standard.Encoder.encodeWriter(w, bytes);
+    try std.base64.Base64Encoder.init(std.base64.standard_alphabet_chars, '=').encodeWriter(w, bytes);
     try w.writeAll("\",\"mimeType\":");
     try writeJsonStr(media_type, w);
     try w.writeAll("}}");
@@ -256,7 +257,7 @@ pub fn writeToolCall(
             debug_trace.logf("acp", "tool call rawInput left out call_id={s} reason=nests deeper than {d} levels", .{ tool_call_id, jsonrpc.max_value_depth });
         } else {
             try w.writeAll(",\"rawInput\":");
-            try std.json.Stringify.value(value, .{}, w);
+            try text_utils.writeJsonCompact(value, w);
         }
     }
     try writeToolCallMeta(w, meta);
@@ -760,11 +761,11 @@ test "model recovery info update wraps the shared report and is clearable" {
     defer out.deinit();
     try writeModelRecoveryInfoUpdate(&out.writer, .{
         .kind = .waiting,
-        .text = core_types.testRecoveryText("Gateway error · next try in 8s · attempt 4 · 1m 12s"),
+        .text = core_types.testRecoveryText("Gateway error · retrying in 8s (try 5) · 1m 12s"),
         .attempt = 4,
     });
     try std.testing.expectEqualStrings(
-        "{\"sessionUpdate\":\"session_info_update\",\"_meta\":{\"fx\":{\"modelResponseRecovery\":{\"state\":\"waiting\",\"attempt\":4,\"message\":\"Gateway error · next try in 8s · attempt 4 · 1m 12s\"}}}}",
+        "{\"sessionUpdate\":\"session_info_update\",\"_meta\":{\"fx\":{\"modelResponseRecovery\":{\"state\":\"waiting\",\"attempt\":4,\"message\":\"Gateway error · retrying in 8s (try 5) · 1m 12s\"}}}}",
         out.writer.buffered(),
     );
 

@@ -4,6 +4,30 @@
 
 const std = @import("std");
 
+/// Makes `std.testing.allocator` refuse every allocation until `restore`.
+/// Code that allocates on it, such as on
+/// `tool_dispatch.presentation_scratch_allocator`, then fails, which shows
+/// that the leak check after each test covers that code; code on
+/// `std.heap.c_allocator`, which no leak check covers, still succeeds.
+pub fn refuse() std.heap.SafeAllocator {
+    const saved = std.testing.allocator_instance;
+    std.testing.allocator_instance = .init(std.testing.failing_allocator, .{});
+    return saved;
+}
+
+pub fn restore(saved: std.heap.SafeAllocator) void {
+    std.testing.allocator_instance = saved;
+}
+
+test "refuse makes the testing allocator refuse until restore" {
+    const saved = refuse();
+    const refused = std.testing.allocator.alloc(u8, 4);
+    restore(saved);
+    try std.testing.expectError(error.OutOfMemory, refused);
+    const memory = try std.testing.allocator.alloc(u8, 4);
+    std.testing.allocator.free(memory);
+}
+
 /// `std.testing.allocator` without in-place resizing.
 ///
 /// `std.heap.SafeAllocator` never reuses memory, so whether a small allocation
@@ -29,6 +53,56 @@ fn alloc(_: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usiz
 
 fn free(_: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
     std.testing.allocator.rawFree(memory, alignment, ret_addr);
+}
+
+/// Fails exactly one allocation, the `fail_index`th one, and forwards the rest
+/// to `child`. `std.testing.FailingAllocator` fails every allocation from its
+/// fail index on, so an out-of-memory error that code swallows is masked by the
+/// next allocation, which also fails. Here a swallowed error shows as a success
+/// after `induced` is set, so a sweep over every index can catch it.
+pub const OneShotFailure = struct {
+    child: std.mem.Allocator,
+    fail_index: usize,
+    /// Allocations asked for so far.
+    index: usize = 0,
+    /// Whether the allocation at `fail_index` was asked for and refused.
+    induced: bool = false,
+
+    pub fn allocator(self: *OneShotFailure) std.mem.Allocator {
+        return .{ .ptr = self, .vtable = &.{
+            .alloc = oneShotAlloc,
+            .resize = std.mem.Allocator.noResize,
+            .remap = std.mem.Allocator.noRemap,
+            .free = oneShotFree,
+        } };
+    }
+
+    fn oneShotAlloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+        const self: *OneShotFailure = @ptrCast(@alignCast(ctx));
+        const index = self.index;
+        self.index += 1;
+        if (index == self.fail_index) {
+            self.induced = true;
+            return null;
+        }
+        return self.child.rawAlloc(len, alignment, ret_addr);
+    }
+
+    fn oneShotFree(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+        const self: *OneShotFailure = @ptrCast(@alignCast(ctx));
+        self.child.rawFree(memory, alignment, ret_addr);
+    }
+};
+
+test "OneShotFailure refuses its one allocation and forwards the rest" {
+    var once: OneShotFailure = .{ .child = std.testing.allocator, .fail_index = 1 };
+    const a = once.allocator();
+    const first = try a.alloc(u8, 4);
+    defer a.free(first);
+    try std.testing.expectError(error.OutOfMemory, a.alloc(u8, 4));
+    try std.testing.expect(once.induced);
+    const third = try a.alloc(u8, 4);
+    a.free(third);
 }
 
 /// Counts the bytes `child` holds for its user, now and at most, for tests

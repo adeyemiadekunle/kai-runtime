@@ -3,10 +3,13 @@
 //! `mcp.engine.Config`, or is held back with the reason, which fx shows.
 
 const std = @import("std");
+const collections = @import("../shared/collections.zig");
+const command_lex = @import("../shell_command/command_lex.zig");
 const credentials = @import("credentials.zig");
 const mcp = @import("../../mcp/mcp.zig");
 const mcp_contract = @import("../mcp/mcp_contract.zig");
 const slack = @import("slack.zig");
+const text_utils = @import("../shared/text_utils.zig");
 
 const Allocator = std.mem.Allocator;
 const McpServerConfig = mcp_contract.McpServerConfig;
@@ -115,7 +118,7 @@ fn commandLine(arena: Allocator, command: []const u8, args: []const []const u8) 
     for (0..args.len + 1) |k| {
         const word = if (k == 0) command else args[k - 1];
         if (k > 0) try out.append(arena, ' ');
-        const plain = word.len > 0 and std.mem.findAny(u8, word, " \t\n'\"$`\\") == null;
+        const plain = word.len > 0 and std.mem.findAny(u8, word, command_lex.whitespace ++ "'\"$`\\") == null;
         if (plain) {
             try out.appendSlice(arena, word);
             continue;
@@ -142,8 +145,8 @@ pub fn resolve(
 ) Allocator.Error!Resolved {
     const servers = try arena.alloc(Server, configs.len);
     const shared = try arena.alloc(bool, configs.len);
-    var engine: std.ArrayList(mcp.engine.Config) = .empty;
-    var engine_server: std.ArrayList(usize) = .empty;
+    var engine: collections.List(mcp.engine.Config) = .empty;
+    var engine_server: collections.List(usize) = .empty;
     for (configs, servers, shared, 0..) |*c, *s, *is_shared, i| {
         s.* = .{
             .name = try arena.dupe(u8, c.name),
@@ -241,9 +244,12 @@ fn reuse(arena: Allocator, value: ?[]const u8, old: ?[]const u8) Allocator.Error
     return try arena.dupe(u8, v);
 }
 
-/// `url`'s scheme and authority, such as `https://mcp.slack.com`.
+/// `url`'s scheme and authority, such as `https://mcp.slack.com`. Text before a
+/// `://` that is not a URI scheme gives no cut, so `url` is returned whole.
 fn origin(url: []const u8) []const u8 {
-    const authority = (std.mem.find(u8, url, "://") orelse return url) + 3;
+    const scheme_end = std.mem.find(u8, url, "://") orelse return url;
+    if (!text_utils.isUriScheme(url[0..scheme_end])) return url;
+    const authority = scheme_end + "://".len;
     return url[0 .. std.mem.findScalarPos(u8, url, authority, '/') orelse url.len];
 }
 
@@ -296,7 +302,7 @@ fn transportFor(
             return .{ .stdio = .{ .argv = argv, .environ_map = map, .cwd = cwd } };
         },
         .http => {
-            var headers: std.ArrayList(std.http.Header) = .empty;
+            var headers: collections.List(std.http.Header) = .empty;
             for (c.headers) |h| try headers.append(arena, .{ .name = h.name, .value = h.value });
             for (c.header_env) |h| {
                 const value = inherited.get(h.env) orelse return hold(arena, s, .missing_env, h.env);
@@ -559,6 +565,11 @@ test "oauth.scopes reach the sign-in space-separated, and without them the serve
     const r = try resolve(arena_state.allocator(), &configs, &inherited, "/Users/example/repo", "/Users/example");
     try testing.expectEqualStrings("custom.scope other.scope", r.engine[0].auth.scopes.?);
     try testing.expectEqual(@as(?[]const u8, null), r.engine[1].auth.scopes);
+}
+
+test "origin cuts the authority only after a URI scheme, and a non-scheme :// gives no cut" {
+    try testing.expectEqualStrings("https://mcp.slack.com", origin("https://mcp.slack.com/mcp"));
+    try testing.expectEqualStrings("user:SECRET://ss@example.com/v1", origin("user:SECRET://ss@example.com/v1"));
 }
 
 test "a variable a header can't carry holds its server back, named, and never reaches a request" {

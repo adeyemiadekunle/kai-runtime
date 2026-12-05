@@ -21,8 +21,9 @@ import {
 import { tmpdir, userInfo } from "node:os";
 import { join } from "node:path";
 import { FX_BIN, fxChildEnv, runFx } from "../evals/eval-helpers";
+import { endPending, untilStopped } from "./fixtures/held-replies";
 import { LineQueue } from "./line-queue";
-import { commandReplays, onlySessionId, savedSessionIds, savedText, storeRoot } from "./saved-sessions";
+import { commandReplays, onlySessionId, parseCompleteJsonlLines, savedSessionIds, savedText, storeRoot } from "./saved-sessions";
 import { latestTraceReportPath, readTraceReport, traceReportNames, waitForNewTraceReport } from "./trace-report";
 import {
   canonicalSubagentIdForStore,
@@ -33,6 +34,7 @@ import {
   fakeGatewayTitleDefault,
   heldFakeGatewayFinalText,
   isVolatileTokenStatusRow,
+  shellQuote,
   startDynamicFakeGateway,
   TITLE_GENERATION_MARKER,
   TmuxSession,
@@ -365,9 +367,11 @@ function startFakeGateway(
   const confirmationRequests: GatewayRequest[] = [];
   const classifierResponses = [...(options.classifierResponses ?? [])];
   const confirmations = confirmationReplay();
+  // The replies still out; the stop below ends them, so a held reply never stays parked.
+  const pending = new Set<() => void>();
   const server = Bun.serve({
     port: 0,
-    async fetch(req) {
+    fetch: (req) => untilStopped(pending, (async () => {
       const url = new URL(req.url);
       if (url.pathname === "/v1/models") {
         return Response.json({
@@ -396,7 +400,7 @@ function startFakeGateway(
       const response = responses.shift();
       if (!response) return new Response("unexpected request", { status: 500 });
       return typeof response === "function" ? await response(body) : response;
-    },
+    })(), "fake gateway stopped"),
   });
   const gateway = {
     baseUrl: `http://127.0.0.1:${server.port}`,
@@ -406,14 +410,11 @@ function startFakeGateway(
     confirmationRequests,
     stop() {
       server.stop(true);
+      endPending(pending);
     },
   };
   gateways.push(gateway);
   return gateway;
-}
-
-function shellQuote(value: string): string {
-  return `'${value.replace(/'/g, "'\\''")}'`;
 }
 
 function writeTerminalOwnershipFixture(path: string) {
@@ -450,7 +451,7 @@ finally:
     if tty_fd is not None:
         os.close(tty_fd)
 
-pending_path = state_path + ".pending"
+pending_path = state_path + "." + str(os.getpid()) + ".pending"
 with open(pending_path, "w", encoding="utf-8") as handle:
     json.dump(state, handle, sort_keys=True)
     handle.flush()
@@ -2204,7 +2205,7 @@ describe("effect-aware command permissions", () => {
 
       // The call ID finds the call in the session log.
       const log = readFileSync(join(storeRoot(root.home), onlySessionId(root.home), "log.jsonl"), "utf8");
-      const records = log.split("\n").filter(Boolean).map((line) => JSON.parse(line));
+      const records = parseCompleteJsonlLines<{ type?: string; data?: { call_id?: string } }>(log);
       expect(records.some((record) => record.type === "tool_call" && record.data?.call_id === "trace_failed_first"))
         .toBe(true);
 
@@ -2339,7 +2340,7 @@ describe("effect-aware command permissions", () => {
       });
 
       activeSession = await TmuxSession.create({
-        cmd: FX_BIN,
+        cmd: shellQuote(FX_BIN),
         cwd: root.workspace,
         env: gatewayEnv(root, gateway, {
           PATH: hostilePath(root),
@@ -2376,6 +2377,116 @@ describe("effect-aware command permissions", () => {
         expect(report).not.toContain(marker);
       }
       expect(report).toContain("CFG.API_KEY='[redacted]'");
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+
+      await activeSession.sendText("/quit");
+      expect(await activeSession.waitForSessionEnd()).toBe(true);
+      await activeSession.kill();
+      activeSession = null;
+    },
+    90_000,
+  );
+
+  test.skipIf(!tmuxAvailable())(
+    "TUI trace masks a secret that a URL, a closing quote, or an open quote runs into",
+    async () => {
+      const root = createIsolatedRoot();
+      const stderrPath = join(root.root, "stderr.log");
+      writeFileSync(stderrPath, "");
+      installClipboardFixture(root, "#!/bin/sh\nexit 1\n");
+      // Fake secrets. In each command the masked part of one secret runs up
+      // to where another secret's key or prefix starts.
+      const commands: Array<[string, string, string, Record<string, unknown>?]> = [
+        ["trace_run_url_password", "echo ok\nhttps://example.com:8080\nPASSWORD=p@sswordLEAKED999", "sswordLEAKED999"],
+        ["trace_run_url_api_key", "echo ok\nhttps://example.com:8080\nAPI_KEY='user@LEAKED_API999'", "LEAKED_API999"],
+        ["trace_run_quote_token", "echo ok\nAPI_KEY='a'TOKEN='LEAK_AFTER_QUOTE1'", "LEAK_AFTER_QUOTE1"],
+        ["trace_run_quote_bearer", "echo ok\nAPI_KEY='a'Bearer LEAK_BEARER_TOKEN_123456", "LEAK_BEARER_TOKEN_123456"],
+        ["trace_run_quote_url", "echo ok\nAPI_KEY='a'https://user:pass,LEAK_URL_PASS@example.com", "LEAK_URL_PASS"],
+        ["trace_run_quote_cfg", "echo ok\nAPI_KEY='a'CFG.TOKEN='LEAK_CFG_TOKEN'", "LEAK_CFG_TOKEN"],
+        ["trace_run_open_quote", "echo ok\nDATABASE_URL='UNCLOSED1\nexport TOKEN='part1 LEAKED_SECRET2'", "LEAKED_SECRET2"],
+        ["trace_run_inner_key", "echo ok\nTOKEN='A API_KEY=B'LEAKA1", "LEAKA1"],
+        ["trace_run_glued_key", "echo ok\nDATABASE_URL='bTOKEN=LEAKB1TOKEN='", "LEAKB1"],
+        ["trace_run_url_no_at", "echo ok\nhttps://user:LEAKE2\nPASSWORD=p@host.example", "LEAKE2"],
+        ["trace_run_escaped_backslash", "echo ok\nAPI_KEY='a\\TOKEN=' LEAK_BSLASH_123456'", "LEAK_BSLASH_123456"],
+        ["trace_run_deep_url", `echo ok\nTOKEN='API_KEY=https://user:${"A".repeat(80)}',LEAK_INNER_URL_789@example.com`, "LEAK_INNER_URL_789"],
+        ["trace_run_outer_double", "echo ok\nAPI_KEY='x\"TOKEN=a\n' LEAK_OUTER_DQ_LIVE\"", "LEAK_OUTER_DQ_LIVE"],
+        ["trace_run_cover_double", "echo ok\nTOKEN='API_KEY=x,\"SECRET=a\n' LEAK_COVER_DQ_LIVE\"", "LEAK_COVER_DQ_LIVE"],
+        ["trace_run_double_next_line", "echo ok\nAPI_KEY='x\"TOKEN=a\n' LEAK_DQ_NEXT_LIVE\"\necho BENIGN_NEXT_LINE", "LEAK_DQ_NEXT_LIVE"],
+        ["trace_run_cut_open_quote", "echo ok\nAPI_KEY='x", "LEAK_LIVE_CWD", { cwd: "/tmp/API_KEY='LEAK_LIVE_CWD'" }],
+        ["trace_run_even_quotes", "echo ok\nAPI_KEY='x\"TOKEN=a'b\n' LEAK_1\"\necho hi && TOKEN='LEAK_LIVE_NEXT_LINE'", "LEAK_LIVE_NEXT_LINE"],
+      ];
+      // An edit whose old text leaves a quote open before the new text's secret.
+      const editId = "trace_edit_cut_open_quote";
+      const rootPrompt = "Run the secret run fixture.";
+      const gateway = startDynamicFakeGateway(async (body) => {
+        if (!body.includes(rootPrompt)) return finalText("unexpected request");
+        for (const [id, command, , options] of commands) {
+          if (!body.includes(`"toolCallId":"${id}"`)) return toolCall(command, options ?? {}, id);
+        }
+        if (!body.includes(`"toolCallId":"${editId}"`)) {
+          return gatewayToolCall("edit_file", {
+            path: "target.txt",
+            old_string: "echo ok\nAPI_KEY='x",
+            new_string: "API_KEY='LEAK_LIVE_NEW_STR'",
+          }, editId);
+        }
+        return finalText("secret runs done");
+      });
+
+      activeSession = await TmuxSession.create({
+        cmd: FX_BIN,
+        cwd: root.workspace,
+        env: gatewayEnv(root, gateway, {
+          PATH: hostilePath(root),
+          TMPDIR: root.root,
+          FX_PERMISSION_MODE: "yolo",
+          FX_TRACE: "0",
+          FX_TRACE_LOG: undefined,
+          FX_TRACE_STDERR: "0",
+        }),
+        stderrPath,
+        width: 120,
+        height: 40,
+      });
+      await activeSession.waitForComposer(TIMEOUT);
+      await activeSession.sendText(rootPrompt);
+      await activeSession.waitForReplyAndTurnEnd("secret runs done", TIMEOUT);
+
+      await activeSession.sendText("/trace");
+      await activeSession.waitForText(
+        process.platform === "darwin" ? "Clipboard copy failed" : "Trace saved at",
+        TIMEOUT,
+      );
+      const records = readFileSync(latestTraceReportPath(root.root), "utf8")
+        .split("\n")
+        .filter(Boolean)
+        .map((line) => JSON.parse(line) as { type: string; [field: string]: unknown });
+      const calls = records.filter((record) => record.type === "tool_call" || record.type === "failed_tool_call");
+      // The arguments only: a shell that runs a fake token as a command name
+      // prints it in its error, where it has no secret's shape.
+      for (const [id, , leak] of commands) {
+        const call = calls.find((record) => record.call_id === id);
+        expect(call).toBeDefined();
+        expect(String(call!.args)).toContain("echo ok");
+        expect(String(call!.args)).not.toContain(leak);
+        // A "KEY=value" mask ends at its closing \", and a mask leaves the
+        // quote that a value is read up to, so the masked arguments stay JSON.
+        if (!/double|cut_open|even_quotes/.test(id)) continue;
+        let parses = true;
+        try {
+          JSON.parse(String(call!.args));
+        } catch {
+          parses = false;
+        }
+        expect({ id, parses }).toEqual({ id, parses: true });
+      }
+      const nextLine = calls.find((record) => record.call_id === "trace_run_double_next_line");
+      expect(String(nextLine!.args)).toContain("echo BENIGN_NEXT_LINE");
+      const edit = calls.find((record) => record.call_id === editId);
+      expect(edit).toBeDefined();
+      expect(String(edit!.args)).toContain("echo ok");
+      expect(String(edit!.args)).not.toContain("LEAK_LIVE_NEW_STR");
+      expect(() => JSON.parse(String(edit!.args))).not.toThrow();
       expect(readFileSync(stderrPath, "utf8")).toBe("");
 
       await activeSession.sendText("/quit");
@@ -2562,6 +2673,106 @@ describe("effect-aware command permissions", () => {
   );
 
   test.skipIf(!tmuxAvailable())(
+    "TUI trace keeps no part of a secret that a borderless table wraps",
+    async () => {
+      const root = createIsolatedRoot();
+      const stderrPath = join(root.root, "stderr.log");
+      writeFileSync(stderrPath, "");
+      installClipboardFixture(root, "#!/bin/sh\nexit 1\n");
+      // On a 40-column screen each table fits only without its box, so its
+      // columns sit two spaces apart and each secret wraps between other
+      // columns' words: in the middle of three columns, then in the first and
+      // the second of two. Each secret has its own letter.
+      const middleToken = "ghp_" + "F".repeat(60);
+      const firstToken = "sk-" + "G".repeat(60);
+      const secondToken = "github_pat_" + "H".repeat(60);
+      const runs = ["FFFFFF", "GGGGGG", "HHHHHH"];
+      const rootPrompt = "Show the borderless secret tables.";
+      const answer = [
+        "| service | token | region |",
+        "| --- | --- | --- |",
+        `| staging-api-v1-alpha-beta | ${middleToken} | us-east-1-prod-az1-blue |`,
+        "",
+        "| token | host |",
+        "| --- | --- |",
+        `| ${firstToken} | db-primary.internal.example |`,
+        "",
+        "| host | token |",
+        "| --- | --- |",
+        `| db-replica.internal.example | ${secondToken} |`,
+        "",
+        "borderless secrets done",
+      ].join("\n");
+      const gateway = startDynamicFakeGateway(async (body) => {
+        if (!body.includes(rootPrompt)) return finalText("unexpected request");
+        return finalText(answer);
+      });
+
+      activeSession = await TmuxSession.create({
+        cmd: shellQuote(FX_BIN),
+        cwd: root.workspace,
+        env: gatewayEnv(root, gateway, {
+          PATH: hostilePath(root),
+          TMPDIR: root.root,
+          FX_PERMISSION_MODE: "yolo",
+          FX_TRACE: "0",
+          FX_TRACE_LOG: undefined,
+          FX_TRACE_STDERR: "0",
+        }),
+        stderrPath,
+        width: 40,
+        height: 60,
+      });
+      await activeSession.waitForComposer(TIMEOUT);
+      await activeSession.sendText(rootPrompt);
+      await activeSession.waitForReplyAndTurnEnd("borderless secrets done", 120_000);
+      const screen = await activeSession.capturePane();
+      expect(screen).not.toContain("┌");
+      for (const run of runs) expect(screen).toContain(run);
+      for (const secret of [middleToken, firstToken, secondToken]) {
+        expect(screen).not.toContain(secret);
+      }
+
+      await activeSession.sendText("/trace");
+      await activeSession.waitForText(
+        process.platform === "darwin" ? "Clipboard copy failed" : "Trace saved at",
+        TIMEOUT,
+      );
+      const records = readFileSync(latestTraceReportPath(root.root), "utf8")
+        .split("\n")
+        .filter(Boolean)
+        .map((line) => JSON.parse(line) as { type: string; [field: string]: unknown });
+
+      const renderer = records.find((record) => record.type === "renderer_state") as
+        | { shadow_grid?: { visible_rows?: Array<{ row: number; text: string }> } }
+        | undefined;
+      const rows = renderer?.shadow_grid?.visible_rows ?? [];
+      expect(rows.length).toBeGreaterThan(0);
+      for (const run of runs) {
+        const leaks = rows.filter((row) => row.text.includes(run)).map((row) => row.text);
+        expect(leaks).toEqual([]);
+      }
+      for (const record of records) {
+        for (const run of runs) {
+          expect(JSON.stringify(record)).not.toContain(run);
+        }
+      }
+      // The other columns' words stay.
+      const shown = rows.map((row) => row.text).join("\n");
+      expect(shown).toContain("borderless secrets done");
+      expect(shown).toContain("service");
+      expect(shown).toContain("region");
+      expect(shown).toContain("host");
+
+      await activeSession.sendText("/quit");
+      expect(await activeSession.waitForSessionEnd()).toBe(true);
+      await activeSession.kill();
+      activeSession = null;
+    },
+    180_000,
+  );
+
+  test.skipIf(!tmuxAvailable())(
     "TUI trace writes every screen row as redacted past 1024 secrets",
     async () => {
       const root = createIsolatedRoot();
@@ -2631,18 +2842,20 @@ describe("effect-aware command permissions", () => {
       const stderrPath = join(root.root, "stderr.log");
       writeFileSync(stderrPath, "");
       installClipboardFixture(root, "#!/bin/sh\nexit 1\n");
-      // The command prints a token wider than the screen, then waits for the
-      // gate file this test creates after /trace, so /trace runs while its
-      // output is still live however slow the runner is.
+      // The command prints a token wider than the screen, says so with a
+      // file, then waits for the gate file this test creates after /trace,
+      // so /trace runs while its output is still live however slow the
+      // runner is.
       const tail = "A".repeat(80);
       const token = "ghp_" + tail;
+      const printed = join(root.workspace, "token-printed");
       const gate = join(root.workspace, "trace-go");
       const rootPrompt = "Run the long secret command.";
       const gateway = startDynamicFakeGateway(async (body) => {
         if (!body.includes(rootPrompt)) return finalText("unexpected request");
         if (!body.includes('"toolCallId":"trace_running_echo"')) {
           return toolCall(
-            `echo '${token}'; while [ ! -e '${gate}' ]; do sleep 0.1; done`,
+            `echo '${token}'; touch '${printed}'; while [ ! -e '${gate}' ]; do sleep 0.1; done`,
             {},
             "trace_running_echo",
           );
@@ -2668,7 +2881,9 @@ describe("effect-aware command permissions", () => {
       await activeSession.waitForComposer(TIMEOUT);
       await activeSession.sendText(rootPrompt);
       // The command is held open by the gate file, so the turn cannot end here.
-      await activeSession.waitForText("AAAAAA", 120_000);
+      // Its row names its programs, not the token in its text.
+      await waitForPath(printed);
+      await activeSession.waitForText("● Running echo", 120_000);
 
       await activeSession.sendText("/trace");
       await activeSession.waitForText(
@@ -2694,12 +2909,14 @@ describe("effect-aware command permissions", () => {
       expect(
         records.filter((record) => record.type === "tool_call" && record.call_id === "trace_running_echo"),
       ).toEqual([]);
-      // The live output was on screen, and its rows are written as [redacted].
+      // The screen held the running row, which names the command's programs
+      // and no part of the token. The tests above check that a secret the
+      // screen shows is written as [redacted].
       const renderer = records.find((record) => record.type === "renderer_state") as
         | { shadow_grid?: { visible_rows?: Array<{ row: number; text: string }> } }
         | undefined;
       const rows = renderer?.shadow_grid?.visible_rows ?? [];
-      expect(rows.some((row) => row.text.includes("[redacted]"))).toBe(true);
+      expect(rows.some((row) => row.text.includes("Running echo"))).toBe(true);
 
       // The checks above ran while the command waited, so let it finish now.
       writeFileSync(gate, "");
@@ -3271,8 +3488,9 @@ describe("effect-aware command permissions", () => {
       writeFileSync(stderrPath, "");
       const gateway = startDynamicFakeGateway(
         (body) => body.includes("Start and wait.")
-          // The first words after a wait, then a reply that never ends.
-          ? heldSse(Bun.sleep(HOLD_MS), [{ type: "text-delta", id: "answer_1", delta: "FIRST_WORDS_ARRIVED" }])
+          // The first words after a wait, then a reply that never ends. The
+          // line ends, so its last word shows.
+          ? heldSse(Bun.sleep(HOLD_MS), [{ type: "text-delta", id: "answer_1", delta: "FIRST_WORDS_ARRIVED\n" }])
           : sse([{ type: "finish", finishReason: { unified: "stop", raw: "stop" }, usage: { inputTokens: { total: 3 }, outputTokens: { total: 1 } } }]),
         { models: [{ id: MODEL, type: "language", tags: ["tool-use"] }] },
       );
@@ -3437,21 +3655,27 @@ describe("effect-aware command permissions", () => {
         .split("\n")
         .map((line) => JSON.parse(line) as Record<string, unknown>);
       expect(lines[0]).toMatchObject({ type: "fx_trace" });
+      // The signal hits an idle TUI blocked inside libc/libSystem, outside fx's
+      // own executable image, so pc_offset is omitted instead of reporting a
+      // bogus ASLR-dependent offset.
       expect(lines[1]).toMatchObject({
         type: "fatal_error",
         error: "signal",
         message: expect.stringMatching(/^Segmentation fault/),
       });
+      expect(lines[1].pc_offset).toBeUndefined();
 
       activeSession = await start();
       await activeSession.waitForComposer(TIMEOUT);
       await activeSession.sendText("/trace");
       const report = await waitForNewTraceReport(tmpDir);
-      expect(report.one("last_crash")).toMatchObject({
+      const lastCrash = report.one("last_crash");
+      expect(lastCrash).toMatchObject({
         status: "recorded",
         error: "signal",
         message: expect.stringMatching(/^Segmentation fault/),
       });
+      expect(lastCrash.pc_offset).toBeUndefined();
       await activeSession.sendText("/quit");
       expect(await activeSession.waitForSessionEnd()).toBe(true);
       await activeSession.kill();
@@ -4005,7 +4229,7 @@ describe("effect-aware command permissions", () => {
   );
 
   test.skipIf(!tmuxAvailable())(
-    "TUI auto mode keeps tools active after one unavailable review",
+    "TUI auto mode asks the person after a review with no valid decision",
     async () => {
       const root = createIsolatedRoot();
       const marker = join(root.workspace, "classifier-fallback-approved.txt");
@@ -4013,15 +4237,13 @@ describe("effect-aware command permissions", () => {
       const gateway = startFakeGateway(
         [
           toolCall(command, {}, "invalid_review_1"),
-          toolCall(command, {}, "invalid_review_2"),
-          toolCall(command, {}, "invalid_review_3"),
           (body) => {
             expect(body).not.toContain('"tools":[]');
             expect(body).not.toContain('"toolChoice":{"type":"none"}');
-            expect(body).toContain("turn_review_budget_exhausted");
-            return toolCall(command, {}, "invalid_review_4");
+            expect(body).toContain("denied");
+            expect(body).not.toContain("review_unavailable");
+            return finalText("Reviewer unavailable handled normally.");
           },
-          finalText("Reviewer unavailable handled normally."),
         ],
         {
           classifierResponses: [finalText("invalid"), finalText("invalid")],
@@ -4041,25 +4263,30 @@ describe("effect-aware command permissions", () => {
           TMPDIR: root.root,
         }),
         stderrPath,
-        width: 120,
+        width: 160,
         height: 40,
       });
       await activeSession.waitForComposer(TIMEOUT);
       await activeSession.sendText("Run the reviewer fallback fixture.");
-      const pane = await activeSession.waitForText(
-        "Reviewer unavailable handled normally.",
+      // A person is at the terminal, so the review with no decision asks
+      // them and says why.
+      await activeSession.waitForText(
+        "Safety review unavailable: the reviewer did not return a valid decision. Allow or reject this action yourself.",
         TIMEOUT,
       );
-
-      expect(pane).not.toContain(COMMAND_APPROVAL_PROMPT);
       expect(existsSync(marker)).toBe(false);
-      expect(gateway.requests).toHaveLength(5);
+      // "3. No" rejects the action, and the turn goes on.
+      await activeSession.sendKeys("3");
+      await activeSession.waitForText("Reviewer unavailable handled normally.", TIMEOUT);
+
+      expect(existsSync(marker)).toBe(false);
+      expect(gateway.requests).toHaveLength(2);
       expect(gateway.classifierRequests).toHaveLength(2);
       const trace = readFileSync(tracePath, "utf8");
       expect(
         trace.match(/decision=unavailable fallback_reason=completion_text/g),
       ).toHaveLength(1);
-      expect(trace.match(/event=auto_review_budget_exhausted/g)).toHaveLength(3);
+      expect(trace.match(/event=auto_review_unavailable_prompt/g)).toHaveLength(1);
       expect(trace).not.toContain("event=turn_permission_denial_preserved");
       expect(trace).not.toContain("event=automatic_recovery_exhausted");
       expect(readFileSync(stderrPath, "utf8")).toBe("");
@@ -5258,6 +5485,9 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
           env: gatewayEnv(root, gateway, {
             FX_TRACE_LOG: tracePath,
             FX_TRACE_SCOPES: "permission",
+            // One wait fits this budget and the next does not, so the
+            // review sends twice.
+            FX_TEST_REVIEW_RETRY_BUDGET_MS: "1500",
           }),
           timeoutMs: TIMEOUT,
         },
@@ -5274,7 +5504,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
       expect(trace.match(/event=auto_review_result/g)).toHaveLength(1);
       expect(trace).toContain("decision=unavailable");
       expect(trace).toContain(
-        "event=auto_review_transport result=transient_failure http_status=502",
+        "event=auto_review_transport result=failed kind=server http_status=502",
       );
       expect(trace).toContain("fallback_reason=transport_transient");
     },

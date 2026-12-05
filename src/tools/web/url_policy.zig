@@ -1,7 +1,9 @@
 const std = @import("std");
+const fmt_rt = @import("../../core/shared/fmt_rt.zig");
 
 const Allocator = std.mem.Allocator;
 const IpAddress = std.Io.net.IpAddress;
+const testing_allocator = @import("../../core/shared/testing_allocator.zig");
 
 pub const Error = error{
     UrlTooLong,
@@ -23,7 +25,6 @@ pub const Error = error{
     NonPublicAddress,
     PortChanged,
     ProtocolChanged,
-    WriteFailed,
     OutOfMemory,
 };
 
@@ -166,6 +167,7 @@ pub fn redirectTarget(alloc: Allocator, current: ValidatedUrl, location: []const
         error.UrlTooLong,
         error.NonPublicAddress,
         => |e| return e,
+        error.OutOfMemory => return error.OutOfMemory,
         else => return error.MalformedLocation,
     };
     errdefer target.deinit(alloc);
@@ -405,7 +407,7 @@ fn normalizePathQuery(alloc: Allocator, path_query: []const u8) ![]u8 {
         if (std.ascii.isWhitespace(char)) return error.RequestTargetWhitespace;
     }
     if (path_query.len == 0) return alloc.dupe(u8, "/");
-    if (path_query[0] == '?') return alloc.print("/{s}", .{path_query});
+    if (path_query[0] == '?') return fmt_rt.allocPrint(alloc, "/{s}", .{path_query});
     return alloc.dupe(u8, path_query);
 }
 
@@ -413,14 +415,14 @@ fn formatRetrievalUrl(alloc: Allocator, scheme: Scheme, host: []const u8, explic
     const host_text = try hostForUrl(alloc, host);
     defer alloc.free(host_text);
     if (explicit_port) |port| {
-        return alloc.print("{s}://{s}:{d}{s}", .{ scheme.text(), host_text, port, path_query });
+        return fmt_rt.allocPrint(alloc, "{s}://{s}:{d}{s}", .{ scheme.text(), host_text, port, path_query });
     }
-    return alloc.print("{s}://{s}{s}", .{ scheme.text(), host_text, path_query });
+    return fmt_rt.allocPrint(alloc, "{s}://{s}{s}", .{ scheme.text(), host_text, path_query });
 }
 
 fn hostForUrl(alloc: Allocator, canonical_host: []const u8) ![]u8 {
     if (std.mem.findScalar(u8, canonical_host, ':') == null) return alloc.dupe(u8, canonical_host);
-    return alloc.print("[{s}]", .{canonical_host});
+    return fmt_rt.allocPrint(alloc, "[{s}]", .{canonical_host});
 }
 
 fn absoluteRedirectUrl(alloc: Allocator, current: ValidatedUrl, location: []const u8) Error![]u8 {
@@ -431,7 +433,7 @@ fn absoluteRedirectUrl(alloc: Allocator, current: ValidatedUrl, location: []cons
         return alloc.dupe(u8, without_fragment);
     }
     if (std.mem.startsWith(u8, without_fragment, "//")) {
-        return alloc.print("{s}:{s}", .{ current.scheme.text(), without_fragment });
+        return fmt_rt.allocPrint(alloc, "{s}:{s}", .{ current.scheme.text(), without_fragment });
     }
     if (hasUnsupportedAbsoluteScheme(without_fragment)) return error.UnsupportedScheme;
 
@@ -459,15 +461,15 @@ fn mergeRelativePath(alloc: Allocator, current_path_query: []const u8, relative:
     const relative_path = relative[0..query_start];
     const relative_query = relative[query_start..];
 
-    const joined = try alloc.print("{s}{s}", .{ current_path[0..base_end], relative_path });
+    const joined = try fmt_rt.allocPrint(alloc, "{s}{s}", .{ current_path[0..base_end], relative_path });
     defer alloc.free(joined);
 
     const normalized_path = try removeDotSegments(alloc, joined);
     defer alloc.free(normalized_path);
-    return alloc.print("{s}{s}", .{ normalized_path, relative_query });
+    return fmt_rt.allocPrint(alloc, "{s}{s}", .{ normalized_path, relative_query });
 }
 
-fn removeDotSegments(alloc: Allocator, path: []const u8) ![]u8 {
+fn removeDotSegments(alloc: Allocator, path: []const u8) Allocator.Error![]u8 {
     var segments: std.ArrayList([]const u8) = .empty;
     defer segments.deinit(alloc);
 
@@ -481,15 +483,15 @@ fn removeDotSegments(alloc: Allocator, path: []const u8) ![]u8 {
         try segments.append(alloc, segment);
     }
 
-    var writer: std.Io.Writer.Allocating = .init(alloc);
-    errdefer writer.deinit();
-    try writer.writer.writeByte('/');
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(alloc);
+    try out.append(alloc, '/');
     for (segments.items, 0..) |segment, index| {
-        if (index > 0) try writer.writer.writeByte('/');
-        try writer.writer.writeAll(segment);
+        if (index > 0) try out.append(alloc, '/');
+        try out.appendSlice(alloc, segment);
     }
-    if (std.mem.endsWith(u8, path, "/") and segments.items.len > 0) try writer.writer.writeByte('/');
-    return writer.toOwnedSlice();
+    if (std.mem.endsWith(u8, path, "/") and segments.items.len > 0) try out.append(alloc, '/');
+    return out.toOwnedSlice(alloc);
 }
 
 fn sameHostOrOptionalWww(a: []const u8, b: []const u8) bool {
@@ -738,6 +740,33 @@ test "web_fetch relative redirect resolves before admission and malformed locati
 
     try std.testing.expectError(error.UnsupportedScheme, redirectTarget(alloc, current, "javascript:alert(1)"));
     try std.testing.expectError(error.MalformedLocation, redirectTarget(alloc, current, "https://exa mple.com/"));
+}
+
+test "FXC-2539: redirect normalization returns OutOfMemory at every allocation index" {
+    const alloc = testing_allocator.no_resize;
+
+    var current = try normalize(alloc, "https://example.com/a/b/page");
+    defer current.deinit(alloc);
+
+    var saw_oom = false;
+    var saw_non_oom = false;
+    var fail_index: usize = 0;
+    while (fail_index < 256) : (fail_index += 1) {
+        var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = fail_index });
+        const result = redirectTarget(failing.allocator(), current, "../next?q=1");
+        if (!failing.has_induced_failure) {
+            var redirected = try result;
+            defer redirected.deinit(alloc);
+            try std.testing.expectEqual(.follow, redirected.kind);
+            try std.testing.expectEqualStrings("https://example.com/a/next?q=1", redirected.target.?.retrieval_url);
+            saw_non_oom = true;
+            break;
+        }
+        try std.testing.expectError(error.OutOfMemory, result);
+        saw_oom = true;
+    }
+    try std.testing.expect(saw_oom);
+    try std.testing.expect(saw_non_oom);
 }
 
 test "web_fetch redirect normalization rejects credentials scope ids control bytes and port changes" {

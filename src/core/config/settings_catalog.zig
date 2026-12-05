@@ -1,5 +1,6 @@
 const std = @import("std");
 const fuzzy_match = @import("../shared/fuzzy_match.zig");
+const list_window = @import("../shared/list_window.zig");
 const model_capabilities = @import("model_capabilities.zig");
 const types = @import("../shared/types.zig");
 
@@ -29,6 +30,7 @@ pub const SettingId = enum {
     statusline_workspace,
     slash_menu_categories,
     collapse_tool_calls,
+    message_background,
     session_titles,
     model,
     effort,
@@ -64,6 +66,7 @@ pub const Snapshot = struct {
     statusline_workspace: bool = false,
     slash_menu_categories: bool = true,
     collapse_tool_calls: bool = false,
+    message_background: bool = false,
     session_titles: bool = true,
     prompt_history: bool = true,
     rex_session_rename: bool = true,
@@ -81,6 +84,7 @@ pub const Snapshot = struct {
             .statusline_workspace => onOff(self.statusline_workspace),
             .slash_menu_categories => onOff(self.slash_menu_categories),
             .collapse_tool_calls => onOff(self.collapse_tool_calls),
+            .message_background => onOff(self.message_background),
             .session_titles => onOff(self.session_titles),
             .prompt_history => onOff(self.prompt_history),
             .rex_session_rename => onOff(self.rex_session_rename),
@@ -224,18 +228,9 @@ pub const Menu = struct {
     pub fn move(self: *Menu, snapshot: *const Snapshot, query: []const u8, delta: i32, visible_items: u16) bool {
         const item_count = filteredCount(snapshot.*, self.category, query);
         if (!self.active or item_count == 0) return false;
-
-        const current: i32 = @intCast(self.selected_index % item_count);
-        var next = current + delta;
-        if (next < 0) next = @as(i32, @intCast(item_count)) - 1;
-        if (next >= @as(i32, @intCast(item_count))) next = 0;
-        self.selected_index = @intCast(next);
-        self.window_start = updateWindowStart(
-            self.window_start,
-            item_count,
-            self.selected_index,
-            @max(visible_items, 1),
-        );
+        // The move starts from the rows the terminal draws, which differ
+        // from `window_start` after it shrinks.
+        list_window.advanceSelectionWithin(&self.selected_index, &self.window_start, item_count, delta, @max(visible_items, 1));
         return true;
     }
 
@@ -263,6 +258,7 @@ const specs = [_]Spec{
     .{ .id = .statusline_workspace, .category = .interface, .label = "Status line workspace", .description = "Show the workspace path and Git branch in the status line" },
     .{ .id = .slash_menu_categories, .category = .interface, .label = "Slash menu categories", .description = "Show categories and skill sources in slash-command results" },
     .{ .id = .collapse_tool_calls, .category = .interface, .label = "Collapse tool calls", .description = "Show only a summary for each group of tool calls" },
+    .{ .id = .message_background, .category = .interface, .label = "Message background", .description = "Fill the background behind your sent messages" },
     .{ .id = .model, .category = .agent, .label = "Model", .description = "Choose the model used for new turns" },
     .{ .id = .effort, .category = .agent, .label = "Reasoning effort", .description = "Control how much reasoning the model applies" },
     .{ .id = .fast_mode, .category = .agent, .label = "Fast mode", .description = "Use faster inference when the model supports it" },
@@ -355,6 +351,7 @@ fn staticOptionsFor(id: SettingId) []const []const u8 {
         .statusline_workspace,
         .slash_menu_categories,
         .collapse_tool_calls,
+        .message_background,
         .session_titles,
         .prompt_history,
         .rex_session_rename,
@@ -398,14 +395,6 @@ pub fn notificationLevel(turn_end: bool, attention_required: bool, max: bool) []
     return "custom";
 }
 
-fn updateWindowStart(start: usize, count: usize, selected: usize, visible: u16) usize {
-    const width: usize = @max(visible, 1);
-    if (count <= width) return 0;
-    if (selected < start) return selected;
-    if (selected >= start + width) return selected - width + 1;
-    return @min(start, count - width);
-}
-
 test "settings catalog projects grouped searchable preferences" {
     const snapshot: Snapshot = .{
         .model = "zai/glm-5.2",
@@ -418,8 +407,8 @@ test "settings catalog projects grouped searchable preferences" {
         .sound_level = "on",
     };
 
-    try std.testing.expectEqual(@as(usize, 14), filteredCount(snapshot, .all, ""));
-    try std.testing.expectEqual(@as(usize, 5), filteredCount(snapshot, .interface, ""));
+    try std.testing.expectEqual(@as(usize, 15), filteredCount(snapshot, .all, ""));
+    try std.testing.expectEqual(@as(usize, 6), filteredCount(snapshot, .interface, ""));
     try std.testing.expectEqual(@as(usize, 6), filteredCount(snapshot, .agent, ""));
     try std.testing.expectEqual(@as(usize, 1), filteredCount(snapshot, .notifications, ""));
     try std.testing.expectEqual(@as(usize, 2), filteredCount(snapshot, .advanced, ""));
@@ -484,6 +473,19 @@ test "settings catalog exposes collapse tool calls as an interface toggle" {
     try std.testing.expectEqualStrings("on", collapse.value);
 }
 
+test "settings catalog exposes message background as an interface toggle that starts off" {
+    const defaults: Snapshot = .{};
+    const item = itemAt(defaults, .interface, "message background", 0).?;
+
+    try std.testing.expectEqual(SettingId.message_background, item.id);
+    try std.testing.expectEqualStrings("Message background", item.label);
+    try std.testing.expectEqualStrings("Fill the background behind your sent messages", item.description);
+    try std.testing.expectEqualStrings("off", item.value);
+    const turn_on = changeAt(&defaults, .message_background, 1).?;
+    try std.testing.expectEqual(SettingId.message_background, turn_on.setting);
+    try std.testing.expectEqualStrings("on", turn_on.value);
+}
+
 test "settings catalog exposes slash menu categories as an interface toggle" {
     const shown: Snapshot = .{ .slash_menu_categories = true };
     const item = itemAt(shown, .interface, "slash menu categories", 0).?;
@@ -498,6 +500,28 @@ test "settings catalog exposes slash menu categories as an interface toggle" {
     const hide = changeAt(&shown, .slash_menu_categories, 0).?;
     try std.testing.expectEqual(SettingId.slash_menu_categories, hide.setting);
     try std.testing.expectEqualStrings("off", hide.value);
+}
+
+test "a settings menu move starts from the rows a short terminal draws" {
+    const snapshot: Snapshot = .{
+        .model = "zai/glm-5.2",
+        .effort = "default",
+        .fast_mode = true,
+        .permission_mode = "ask",
+        .statusline_context = true,
+        .prompt_history = true,
+        .sound_level = "on",
+    };
+    var menu: Menu = .{};
+    menu.open();
+    try std.testing.expect(filteredCount(snapshot, menu.category, "") >= 6);
+
+    // Opened on the fifth setting with six rows, the window starts at 0;
+    // three rows draw it from the third. Up stays inside the drawn rows.
+    menu.selected_index = 4;
+    try std.testing.expect(menu.move(&snapshot, "", -1, 3));
+    try std.testing.expectEqual(@as(usize, 3), menu.selected_index);
+    try std.testing.expectEqual(@as(usize, 2), menu.window_start);
 }
 
 test "settings menu navigates rows and changes selected values inline" {

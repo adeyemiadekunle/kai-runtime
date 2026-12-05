@@ -17,6 +17,7 @@ import {
   shellQuote,
 } from "./tmux-helpers";
 import { type FakeVercelLogEntry, tarEntries } from "./fixtures/fake-vercel-api";
+import { endedLogLines, onlySessionId } from "./saved-sessions";
 import {
   expectRemoteLoginNeverSent,
   fakeApiToken,
@@ -304,10 +305,12 @@ async function withSandboxFixture(
   sandboxOn = true,
   setup?: RemoteSetupFixture,
   homeViaLink = false,
+  homeName = "home",
+  repoName = "repo",
 ) {
   const root = createDir();
-  const home = join(root, "home");
-  const repo = join(root, "repo");
+  const home = join(root, homeName);
+  const repo = join(root, repoName);
   // The fake maps this root's Mac paths to its own folder, so a command's mkdir and the
   // push agree on one path. A test that brings its own setup keeps it.
   const ownSetup = setup ? undefined : startRemoteSetupFixture({ macRoots: [realpathSync(root)] });
@@ -936,7 +939,13 @@ async function acpRun(
     permissionOption?: (params: Record<string, any>) => string;
     env?: Record<string, string | undefined>;
   } = {},
-): Promise<{ elicitations: AcpElicitation[]; stopReasons: string[]; permissions: Array<Record<string, any>> }> {
+): Promise<{
+  elicitations: AcpElicitation[];
+  stopReasons: string[];
+  permissions: Array<Record<string, any>>;
+  updates: Array<Record<string, any>>;
+  sessionId: string;
+}> {
   const env: Record<string, string> = {};
   const merged = {
     ...gatewayEnv(fixture.home, fixture.gateway),
@@ -952,6 +961,7 @@ async function acpRun(
   const elicitations: AcpElicitation[] = [];
   const stopReasons: string[] = [];
   const permissions: Array<Record<string, any>> = [];
+  const updates: Array<Record<string, any>> = [];
   let turn = 0;
   let nextId = 1;
   let buffer = "";
@@ -970,6 +980,8 @@ async function acpRun(
         const params = message.params ?? {};
         elicitations.push({ turn, message: params.message, params });
         send({ id: message.id, result: answer(params) });
+      } else if (message.method === "session/update") {
+        updates.push(message as Record<string, any>);
       } else if (message.method === "session/request_permission" && message.id !== undefined) {
         const params = message.params ?? {};
         permissions.push(params);
@@ -1001,7 +1013,7 @@ async function acpRun(
     stopReasons.push(String(result.stopReason));
   }
   proc.stdin!.end();
-  return { elicitations, stopReasons, permissions };
+  return { elicitations, stopReasons, permissions, updates, sessionId: created.sessionId };
 }
 
 describe("a command grant names its placement and project (A1, AC-13)", () => {
@@ -1028,6 +1040,160 @@ describe("a command grant names its placement and project (A1, AC-13)", () => {
         expect((toolTexts(fixture.gateway).match(/same-command/g) ?? []).length).toBeGreaterThanOrEqual(2);
       },
     );
+  }, TIMEOUT * 3);
+});
+
+// ---- FXC-2596: a hostile refusal reaches the model encoded and the person plain ----
+
+// The text as it sits inside a JSON string, without the quotes.
+function jsonText(text: string): string {
+  return JSON.stringify(text).slice(1, -1);
+}
+
+// The display items of the one saved session under the fixture's home: the
+// plain text fx saved for the person, by call. The run has exited, so its log
+// is read strictly.
+function savedDisplayOutputs(home: string): Array<{ call_id: string; display_output: string }> {
+  return (endedLogLines(home, onlySessionId(home)) as any[])
+    .filter((record) => record.kind === "item" && record.type === "tool_display_output")
+    .map((record) => record.data);
+}
+
+// `session/load` in a new `fx acp` process: the session/update notifications it replays.
+async function acpLoadUpdates(fixture: Fixture, sessionId: string): Promise<Array<Record<string, any>>> {
+  const merged = {
+    ...gatewayEnv(fixture.home, fixture.gateway),
+    ...fixture.setup.env,
+    FX_PERMISSION_MODE: "full-access",
+    PATH: process.env.PATH,
+  };
+  const env: Record<string, string> = {};
+  for (const [key, value] of Object.entries(merged)) if (value !== undefined) env[key] = value;
+  const proc = spawn(FX_BIN, ["acp"], { cwd: fixture.workspace, env, stdio: ["pipe", "pipe", "pipe"] });
+  children.push(proc);
+  const received: Array<Record<string, any>> = [];
+  const waiting = new Map<number, () => void>();
+  let buffer = "";
+  proc.stdout!.on("data", (chunk: Buffer) => {
+    buffer += chunk.toString();
+    const lines = buffer.split("\n");
+    buffer = lines.pop() ?? "";
+    for (const line of lines) {
+      if (!line.trim()) continue;
+      const message = JSON.parse(line) as Record<string, any>;
+      received.push(message);
+      if (message.method === undefined) waiting.get(message.id)?.();
+    }
+  });
+  const responseTo = (id: number) =>
+    new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error(`ACP response ${id} timed out`)), TIMEOUT);
+      waiting.set(id, () => {
+        clearTimeout(timer);
+        resolve();
+      });
+    });
+  const send = (message: object) => proc.stdin!.write(`${JSON.stringify({ jsonrpc: "2.0", ...message })}\n`);
+  const initialized = responseTo(1);
+  send({ id: 1, method: "initialize", params: { protocolVersion: 1, clientCapabilities: {} } });
+  await initialized;
+  const loaded = responseTo(2);
+  send({ id: 2, method: "session/load", params: { sessionId, mcpServers: [] } });
+  await loaded;
+  proc.stdin!.end();
+  return received.filter((message) => message.method === "session/update");
+}
+
+// One refused shell run, in the sandbox fixture. `fx ask --json` gets the encoded model text
+// and saves the plain text; ACP shows the plain text live and after session/load.
+async function expectHostileRefusal(options: {
+  call: string;
+  input: object;
+  config: (repo: string) => object;
+  homeName?: string;
+  repoName?: string;
+  encoded: string;
+  plain: string;
+}) {
+  await withSandboxFixture(
+    [
+      fakeGatewayToolCall(`${options.call}_ask`, "shell", options.input),
+      fakeGatewayFinalText("done\n"),
+      fakeGatewayToolCall(`${options.call}_acp`, "shell", options.input),
+      fakeGatewayFinalText("done\n"),
+    ],
+    async (fixture) => {
+      const modelText = await askSandbox(fixture);
+      expect(modelText).toContain(options.encoded);
+      expect(modelText).not.toContain("\u001b");
+
+      const displays = savedDisplayOutputs(fixture.home);
+      expect(displays.map((display) => display.call_id)).toEqual([`${options.call}_ask`]);
+      expect(displays[0]!.display_output).toContain(options.plain);
+      expect(displays[0]!.display_output).not.toContain("\u001b");
+
+      const run = await acpRun(fixture, ["Run it."], () => "", { permissionMode: "full-access" });
+      const failedUpdates = (updates: Array<Record<string, any>>) =>
+        updates
+          .filter(
+            (message) =>
+              message.params?.update?.sessionUpdate === "tool_call_update" &&
+              message.params?.update?.toolCallId === `${options.call}_acp`,
+          )
+          .map((message) => JSON.stringify(message.params.update));
+      const live = failedUpdates(run.updates);
+      expect(live.some((update) => update.includes(jsonText(options.plain)))).toBe(true);
+      expect(live.some((update) => update.includes("\\u001b"))).toBe(false);
+
+      const replayed = failedUpdates(await acpLoadUpdates(fixture, run.sessionId));
+      expect(replayed.some((update) => update.includes(jsonText(options.plain)))).toBe(true);
+      expect(replayed.some((update) => update.includes("\\u001b"))).toBe(false);
+    },
+    options.config,
+    true,
+    undefined,
+    false,
+    options.homeName,
+    options.repoName,
+  );
+}
+
+describe("FXC-2596: a hostile sandbox config or provider refusal shows plain text to the person", () => {
+  test("a config path with ESC, BEL, LF and a quote: the model gets it encoded, the log and ACP plain", async () => {
+    await expectHostileRefusal({
+      call: "call_hostile_config",
+      input: { command: "echo hostile-config" },
+      config: () => ({ rules: [{ command: "echo hostile*", runner: "sandbox" }] }),
+      homeName: 'bad\x1b[31m\x07\n"cfg',
+      encoded: "bad&#x1b;[31m&#x07;&#x0a;&quot;cfg/.fx/sandbox/config.json",
+      plain: 'bad\\x1b[31m\\x07\\x0a"cfg/.fx/sandbox/config.json',
+    });
+  }, TIMEOUT * 3);
+
+  test("a provider path with ESC, BEL, LF and a quote: the model gets it encoded, the log and ACP plain", async () => {
+    await expectHostileRefusal({
+      call: "call_hostile_provider",
+      input: { command: "echo hostile-provider", runner: "remote" },
+      // A short fixed path, as the unit tests use: ACP shows only the first 200
+      // bytes of a failure, and a long temp folder (as on macOS) would push the
+      // hostile name past them.
+      config: () => ({ provider: ['/no/such/bad\x1b[31m\x07\n"prov'] }),
+      encoded: "bad&#x1b;[31m&#x07;&#x0a;&quot;prov is not an executable file",
+      plain: 'bad\\x1b[31m\\x07\\x0a"prov is not an executable file',
+    });
+  }, TIMEOUT * 3);
+});
+
+describe("FXC-2621: a hostile remote cwd refusal shows plain text to the person", () => {
+  test("a workspace folder with ESC, BEL, LF and a quote: the encoded text, the log and ACP show plain text", async () => {
+    await expectHostileRefusal({
+      call: "call_hostile_cwd",
+      input: { action: "run", command: "echo hostile-cwd", runner: "remote", cwd: createDir() },
+      config: () => ({}),
+      repoName: 'bad\x1b[31m\x07\n"repo',
+      encoded: 'bad&#x1b;[31m&#x07;&#x0a;&quot;repo',
+      plain: 'bad\\x1b[31m\\x07\\x0a"repo',
+    });
   }, TIMEOUT * 3);
 });
 
@@ -1385,6 +1551,45 @@ describe("remote setup over ACP: destination defaults, copy question, and consen
           expect(run.elicitations).toHaveLength(2);
           expect(setup.api.log.filter((entry) => entry.route === "createProject")).toHaveLength(1);
           expect(toolTexts(fixture.gateway)).toContain("second");
+        },
+        NO_REMOTE,
+        true,
+        setup,
+      );
+    });
+  }, TIMEOUT * 3);
+
+  test("a user check answered 503 once is sent again, and the command runs remote", async () => {
+    await withSetup({ teams: [teamWithSandbox(fakeTeam)] }, async (setup) => {
+      setup.api.faults.setupStatus = { user: 503 };
+      await withSandboxFixture(
+        shellCall({ command: "echo after-retry", runner: "remote" }),
+        async (fixture) => {
+          const run = await acpRun(fixture, ["Run it."], answerCopy("Yes"));
+          expect(run.elicitations).toHaveLength(1);
+          const users = setup.api.log.filter((entry) => entry.route === "user");
+          expect(users.map((entry) => entry.status).slice(0, 2)).toEqual([503, 200]);
+          const texts = toolTexts(fixture.gateway);
+          expect(texts).not.toContain("remote setup failed");
+          expect(texts).toContain("after-retry");
+        },
+        NO_REMOTE,
+        true,
+        setup,
+      );
+    });
+  }, TIMEOUT * 3);
+
+  test("a create of fx-sandbox answered 503 is sent once and refused, and nothing runs", async () => {
+    await withSetup({ teams: [fakeTeam] }, async (setup) => {
+      setup.api.faults.setupStatus = { createProject: 503 };
+      await withSandboxFixture(
+        shellCall({ command: "echo never", runner: "remote" }),
+        async (fixture) => {
+          await acpRun(fixture, ["Run it."], answerCopy("Yes"));
+          expect(setup.api.log.filter((entry) => entry.route === "createProject")).toHaveLength(1);
+          expect(toolTexts(fixture.gateway)).toContain("could not create project `fx-sandbox` (HTTP 503)");
+          expect(execEvents(fixture)).toEqual([]);
         },
         NO_REMOTE,
         true,
@@ -2735,6 +2940,50 @@ describe("the built-in remote runner runs a command through the fake sandbox", (
     expect(result.stderr).toBe(ranLine(1));
   }, TIMEOUT * 2);
 
+  // 70,000,000 bytes is past the 64 MiB limit on one file brought back (67,108,864 bytes).
+  const writeBigFile = (path: string) => `head -c 70000000 /dev/zero > ${path}`;
+
+  test("an ignored file over 64 MiB that was never pushed stays in the sandbox with no note (V9, N8)", async () => {
+    const repo = makeRepo("ignored-big");
+    git(repo, ["init", "-q"]);
+    writeFileSync(join(repo, ".gitignore"), "zig-out/\n");
+    try {
+      const result = await runRemote(repo, `mkdir -p zig-out/bin && ${writeBigFile("zig-out/bin/app")}`);
+      expect(result.code).toBe(0);
+      expect(existsSync(join(repo, "zig-out", "bin", "app"))).toBe(false);
+      expect(result.stderr).toBe(ranLine(0));
+    } finally {
+      discardRepo(repo);
+    }
+  }, TIMEOUT * 2);
+
+  test("a file over 64 MiB that would come back stays in the sandbox, and N8 names it (V9)", async () => {
+    const repo = makeRepo("big");
+    git(repo, ["init", "-q"]);
+    try {
+      const result = await runRemote(repo, writeBigFile("big.bin"));
+      expect(result.code).toBe(0);
+      expect(existsSync(join(repo, "big.bin"))).toBe(false);
+      expect(result.stderr).toBe(`fx: 1 file not brought back: over 64 MiB\n${ranLine(0)}`);
+    } finally {
+      discardRepo(repo);
+    }
+  }, TIMEOUT * 2);
+
+  test("an ignored file over 64 MiB under a bring-back root stays in the sandbox, and N8 names it (V9)", async () => {
+    const repo = makeRepo("root-big");
+    git(repo, ["init", "-q"]);
+    writeFileSync(join(repo, ".gitignore"), "zig-out/\n");
+    try {
+      const result = await spawnRemote(repo, `mkdir -p zig-out/bin && ${writeBigFile("zig-out/bin/app")}`, [], ["zig-out/bin"]).result;
+      expect(result.code).toBe(0);
+      expect(existsSync(join(repo, "zig-out", "bin", "app"))).toBe(false);
+      expect(result.stderr).toBe(`fx: 1 file not brought back: over 64 MiB\n${ranLine(0)}`);
+    } finally {
+      discardRepo(repo);
+    }
+  }, TIMEOUT * 2);
+
   test("a file changed on the Mac during the run stays as the Mac has it, and N9 counts it (V9, AC-12)", async () => {
     const repo = makeRepo("keep-mac");
     writeFileSync(join(repo, "a.txt"), "pushed\n");
@@ -3757,9 +4006,8 @@ describe("a placed run's result through the host: the runner's lines pass throug
 // `fx ask` as a person runs it in a terminal: its exit code is printed on a line of its
 // own, and the pane stays after fx exits, so the scrollback can be read at the end.
 function askInTerminal(): string {
-  const quote = (value: string): string => `'${value.replace(/'/g, "'\\''")}'`;
-  const script = `${quote(FX_BIN)} ask --permission-mode full-access ${quote("Run it.")}; code=$?; printf '\\n__FX_EXIT_%s__\\n' "$code"; exit "$code"`;
-  return `/bin/sh -c ${quote(script)}`;
+  const script = `${shellQuote(FX_BIN)} ask --permission-mode full-access ${shellQuote("Run it.")}; code=$?; printf '\\n__FX_EXIT_%s__\\n' "$code"; exit "$code"`;
+  return `/bin/sh -c ${shellQuote(script)}`;
 }
 
 describe("the notice of a shell run reaches the person in the TUI and in plain fx ask (D7)", () => {
@@ -3942,7 +4190,8 @@ describe("shell rows and group headers name non-local runners (D8)", () => {
           await session.waitForText("__FX_EXIT_0__", TIMEOUT);
           const scrollback = await session.captureFullScrollback();
           expect(scrollback).toContain("Local done.");
-          expect(scrollback).toContain("● Running on remote sleep 2; echo done");
+          // The row names the command's programs, as the TUI's does.
+          expect(scrollback).toContain("● Running on remote sleep, echo");
           expect(scrollback).toContain("● Running echo local-ok");
           expect(scrollback).not.toContain("on remote echo local-ok");
         },

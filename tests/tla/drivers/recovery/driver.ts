@@ -29,10 +29,10 @@ import { REPO_ROOT, TLA_ROOT, outDir, runTlc } from "../lib/tlc";
 type Model = Record<string, any>;
 type Edge = { to: string; label: string };
 type Graph = { states: Map<string, Model>; next: Map<string, Edge[]>; inits: string[] };
-type Op = Record<string, unknown> & { continues?: boolean };
+type Op = Record<string, unknown> & { continues?: boolean; crashes?: number };
 type Result = {
   plan: { save: boolean; send: { compact: boolean; no_fast: boolean; no_effort_updates: boolean } | null; status: { kind: string; need: string | null } | null; finish: string | null } | null;
-  state: { phase: string; need: string | null; attempt: number; deaths: number; clean: boolean; flowing: boolean; streak: number; streak_kind: string | null; no_effort_updates: boolean };
+  state: { phase: string; need: string | null; attempt: number; clean: boolean; flowing: boolean; streak: number; streak_kind: string | null; no_effort_updates: boolean };
   disk: { ph: string; clean: boolean; deaths: number; need: string | null } | null;
   error: string | null;
 };
@@ -142,8 +142,10 @@ async function loadGraph(out: string): Promise<Graph> {
 // that host keeps no record.
 function opsFor(label: string, s: Model): Op[] {
   switch (label) {
-    case "Responding": return [{ op: "event", name: "responding" }];
-    case "HandOff": return [{ op: "handoff" }];
+    // A minute of silence on the wire first, as on a slow link: a resend's
+    // retry status must still show when the first byte comes
+    // (RetryStaysUntilAnswer).
+    case "Responding": return [{ op: "silent" }, { op: "event", name: "responding" }];
     case "Respond":
       if (s.net === "down") return [{ op: "failed", kind: "offline" }];
       if (s.needUser) return [{ op: "failed", kind: "sign_in" }];
@@ -158,9 +160,9 @@ function opsFor(label: string, s: Model): Op[] {
     case "TimerFires": return [{ op: "wait" }];
     case "Crash": return [{ op: "exit" }];
     case "Close": return [{ op: "event", name: "closing" }, { op: "exit" }];
-    case "Relaunch": return [{ op: "start", resume: true }];
+    case "Relaunch": return [{ op: "start", resume: true, crashes: s.deaths }];
     case "Yield": return [{ op: "event", name: "closing" }, { op: "exit" }];
-    case "Continue": return [{ op: "start", resume: true, continues: true }];
+    case "Continue": return [{ op: "start", resume: true, continues: true, crashes: s.deaths }];
     case "UserCancels": return [{ op: "event", name: "user_cancel" }];
     case "UserActs": return [{ op: "event", name: "user_continue" }];
     case "NetDown": case "NetUp": case "GatewayBreak": case "GatewayHeal": case "NeedUserFault":
@@ -300,6 +302,12 @@ function check(walks: Walk[], graph: Graph, results: Result[], tamper: boolean):
       const send = own.find((result) => result.plan?.send)?.plan?.send;
       if (send) expect("send without effort updates", t.dropped, send.no_effort_updates);
 
+      // A minute of silence before the first byte never clears a resend's
+      // retry status (RetryStaysUntilAnswer).
+      if (step.label === "Responding" && s.status === "retrying") {
+        expect("status while the resend is silent", "retrying", own[0]!.plan?.status?.kind ?? "retrying");
+      }
+
       // The status line, which a new process starts without.
       if (step.label === "Init" || step.label === "Relaunch" || step.label === "Continue") shown = "clear";
       for (const result of own) if (result.plan?.status) shown = result.plan.status.kind;
@@ -312,11 +320,14 @@ function check(walks: Walk[], graph: Graph, results: Result[], tamper: boolean):
       if (!t.alive) return;
       if (!Active.has(t.phase)) {
         // fx, not the module, ends a request nobody can answer (HostEnds);
-        // a budgeted host ends inside the module with finish: "failed".
+        // a budgeted host ends inside the module with finish: "failed", and a
+        // start at the crash-loop guard with finish: "crash_loop".
         const finish = t.phase === "done_ok"
           ? "succeeded"
           : t.phase === "done_cancel"
           ? "cancelled"
+          : t.phase === "done_crash_loop"
+          ? "crash_loop"
           : step.label === "HostEnds"
           ? null
           : "failed";
@@ -329,15 +340,13 @@ function check(walks: Walk[], graph: Graph, results: Result[], tamper: boolean):
       expect("attempt", t.attempt, Math.min(real.attempt, MaxAttempt));
       expect("flowing", t.flowing, real.flowing);
       expect("effort updates dropped", t.dropped, real.no_effort_updates);
-      expect("abrupt deaths", t.seenDeaths, Math.min(real.deaths, options.faults));
       // The run of blocks is the module's streak while it counts blocks;
       // the model's saturates one past the resends.
       expect("blocks in a row", t.filterRun,
         real.streak_kind === "content_filter" ? Math.min(real.streak, FilterResends + 1) : 0);
-      // A relaunch that asks first asks about the crash loop, unless the
-      // request was already waiting for the user.
-      if ((step.label === "Relaunch" || step.label === "Continue") && t.phase === "need_user" && s.phase !== "need_user") {
-        expect("need", "crash_loop", real.need);
+      // A relaunch or continuation never opens a new question.
+      if ((step.label === "Relaunch" || step.label === "Continue") && t.phase === "need_user") {
+        expect("already waiting", true, s.phase === "need_user");
       }
     });
   });
@@ -396,9 +405,9 @@ if (options.selfCheck) {
       planted: "        .send = .{ .no_fast = state.flags.no_fast, .no_effort_updates = state.no_effort_updates },\n        .status = show(state, retryingStatus(state)),",
     },
     {
-      name: "never hands a resend's status back to the thinking row",
-      target: "else if (state.shown != 0 and !state.flowing and now_ms -| state.sent_ms >= handoff_ms)",
-      planted: "else if (state.shown != 0 and !state.flowing and now_ms -| state.sent_ms >= handoff_ms and false)",
+      name: "hands a silent resend's status back to the thinking row, as fx did",
+      target: "        .sending => if (state.polling)\n            refresh(state, signInStatus(state, now_ms))\n        else\n            .{},",
+      planted: "        .sending => if (state.polling)\n            refresh(state, signInStatus(state, now_ms))\n        else if (state.shown != 0 and !state.flowing)\n            .{ .status = show(state, .{ .kind = .clear }) }\n        else\n            .{},",
     },
     {
       name: "resends every blocked reply",
@@ -416,9 +425,9 @@ if (options.selfCheck) {
       planted: "",
     },
     {
-      name: "forgets its crashes when the user signs in",
-      target: "if (state.need == .crash_loop) state.abrupt_deaths = 0;",
-      planted: "state.abrupt_deaths = 0;",
+      name: "ignores the crash-loop guard on start",
+      target: "    if (stopsTurn(start.crashes)) {\n        state.* = .{};\n        return .{ .finish = .crash_loop };\n    }\n",
+      planted: "",
     },
     {
       name: "shows a turn it continues after a restart as a retry",

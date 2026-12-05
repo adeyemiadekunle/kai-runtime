@@ -5,6 +5,7 @@
 //! are fx's own MCP code.
 
 const std = @import("std");
+const collections = @import("../shared/collections.zig");
 const runtime_mod = @import("runtime.zig");
 const config = @import("config.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
@@ -300,7 +301,7 @@ pub const Catalog = struct {
 
         var scratch: std.heap.ArenaAllocator = .init(c.gpa);
         defer scratch.deinit();
-        var candidates: std.ArrayList(tool_search.Candidate) = .empty;
+        var candidates: collections.List(tool_search.Candidate) = .empty;
         c.mutex.lockUncancelable(c.io);
         defer c.mutex.unlock(c.io);
         for (c.servers, c.lists, 0..) |s, l, i| {
@@ -317,6 +318,7 @@ pub const Catalog = struct {
         var matched: std.ArrayList(usize) = .empty;
         defer matched.deinit(alloc);
         var result = try tool_search.rank(alloc, candidates.items, request, limits, if (open) &matched else null);
+        errdefer result.deinit(alloc);
         if (open and matched.items.len == 0) result.model_output = try c.withUnavailableLocked(alloc, result.model_output);
         return result;
     }
@@ -324,14 +326,15 @@ pub const Catalog = struct {
     /// `page` saying why each searched server whose list failed, needs a
     /// login, or is held was skipped.
     fn withUnavailableLocked(c: *Catalog, alloc: Allocator, page: []u8) ![]u8 {
-        var reasons: std.ArrayList([]const u8) = .empty;
+        var reasons: collections.List([]const u8) = .empty;
         defer {
             for (reasons.items) |reason| alloc.free(reason);
             reasons.deinit(alloc);
         }
         for (c.servers, c.lists) |s, l| {
-            try reasons.ensureUnusedCapacity(alloc, 1);
-            reasons.appendAssumeCapacity(try c.unavailableText(alloc, s, l) orelse continue);
+            const reason = try c.unavailableText(alloc, s, l) orelse continue;
+            errdefer alloc.free(reason);
+            try reasons.append(alloc, reason);
         }
         if (reasons.items.len == 0) return page;
         return tool_search.withUnavailable(alloc, page, reasons.items);
@@ -432,7 +435,7 @@ pub const Catalog = struct {
     /// Every loaded tool is named: what a deny rule hides is decided by the
     /// mode of the agent that uses the list (`permissions.mcpRules`), not here.
     pub fn snapshotToolNames(c: *Catalog, alloc: Allocator) ![][]u8 {
-        var names: std.ArrayList([]u8) = .empty;
+        var names: collections.List([]u8) = .empty;
         errdefer {
             for (names.items) |n| alloc.free(n);
             names.deinit(alloc);
@@ -462,8 +465,8 @@ pub const Catalog = struct {
         owner_id: []const u8,
         parent_id: []const u8,
     ) !access_policy.View {
-        var servers: std.ArrayList(access_policy.ServerIdentity) = .empty;
-        var tools: std.ArrayList(access_policy.ToolIdentity) = .empty;
+        var servers: collections.List(access_policy.ServerIdentity) = .empty;
+        var tools: collections.List(access_policy.ToolIdentity) = .empty;
         errdefer {
             for (servers.items) |*s| s.deinit(alloc);
             servers.deinit(alloc);
@@ -483,16 +486,16 @@ pub const Catalog = struct {
                 .waiting_for_approval, .rejected, .disabled, .unsupported, .missing_env, .invalid_env => continue,
                 else => {},
             }
-            try servers.ensureUnusedCapacity(alloc, 1);
-            servers.appendAssumeCapacity(.{
-                .name = try alloc.dupe(u8, s.name),
-            });
+            const server_name = try alloc.dupe(u8, s.name);
+            errdefer alloc.free(server_name);
+            try servers.append(alloc, .{ .name = server_name });
             if (l.state != .loaded) continue;
             for (l.tools) |tool| {
-                try tools.ensureUnusedCapacity(alloc, 1);
                 const name = try alloc.dupe(u8, tool.prefixed_name);
                 errdefer alloc.free(name);
-                tools.appendAssumeCapacity(.{ .name = name, .server_name = try alloc.dupe(u8, s.name) });
+                const owner_server = try alloc.dupe(u8, s.name);
+                errdefer alloc.free(owner_server);
+                try tools.append(alloc, .{ .name = name, .server_name = owner_server });
             }
         }
         const owner = try alloc.dupe(u8, owner_id);
@@ -522,7 +525,7 @@ pub const Catalog = struct {
         var scratch: std.heap.ArenaAllocator = .init(c.gpa);
         defer scratch.deinit();
         const statuses = try c.runtime.statuses(scratch.allocator());
-        var out: std.ArrayList([]const u8) = .empty;
+        var out: collections.List([]const u8) = .empty;
         errdefer {
             for (out.items) |name| alloc.free(name);
             out.deinit(alloc);
@@ -535,8 +538,9 @@ pub const Catalog = struct {
                 .waiting_for_approval, .rejected => continue,
                 else => {},
             }
-            try out.ensureUnusedCapacity(alloc, 1);
-            out.appendAssumeCapacity(try alloc.dupe(u8, s.name));
+            const name = try alloc.dupe(u8, s.name);
+            errdefer alloc.free(name);
+            try out.append(alloc, name);
         }
         return out.toOwnedSlice(alloc);
     }
@@ -756,7 +760,7 @@ pub const Catalog = struct {
 
     /// The tools of one listed server as fx names them, in `a`.
     fn build(c: *Catalog, a: Allocator, server_name: []const u8, listed: []const runtime_mod.Tool) Allocator.Error![]McpTool {
-        var out: std.ArrayList(McpTool) = .empty;
+        var out: collections.List(McpTool) = .empty;
         for (listed) |item| {
             const parsed = switch (try dropped_tools.read(a, item.raw)) {
                 .tool => |tool| tool,
@@ -776,7 +780,7 @@ pub const Catalog = struct {
                 .original_name = parsed.name,
                 .prefixed_name = prefixed,
                 .title = parsed.title,
-                .description = if (parsed.description.len > 0) parsed.description else try a.dupe(u8, "MCP tool"),
+                .description = if (std.mem.trim(u8, parsed.description, &std.ascii.whitespace).len > 0) parsed.description else try a.dupe(u8, "MCP tool"),
                 .input_schema_json = parsed.input_schema_json,
                 .output_schema_json = parsed.output_schema_json,
                 .icons_json = parsed.icons_json,
@@ -960,7 +964,16 @@ fn statusOf(statuses: []const runtime_mod.Status, name: []const u8) ?runtime_mod
 
 fn render(arena: Allocator, server: []const u8, name: []const u8, answer: runtime_mod.CallResult, max_bytes: usize, view: tool_mcp_runtime.ResultView, how: SignIn, refused: ?[]const u8) !?tool_mcp_runtime.CallResult {
     const response = switch (answer) {
-        .result => |r| if (r.structured) |structured|
+        .result => |r| if (view == .as_sent)
+            return try tool_result.commandData(arena, .{
+                .server_name = server,
+                .tool_name = name,
+                .content_json = r.content,
+                .structured_json = r.structured,
+                .is_error = r.is_error,
+                .max_bytes = max_bytes,
+            })
+        else if (r.structured) |structured|
             try arena.print("{{\"jsonrpc\":\"2.0\",\"id\":0,\"result\":{{\"content\":{s},\"structuredContent\":{s},\"isError\":{s}}}}}", .{ r.content, structured, if (r.is_error) "true" else "false" })
         else
             try arena.print("{{\"jsonrpc\":\"2.0\",\"id\":0,\"result\":{{\"content\":{s},\"isError\":{s}}}}}", .{ r.content, if (r.is_error) "true" else "false" }),
@@ -1105,6 +1118,7 @@ fn Operations(comptime Source: type) type {
 }
 
 const testing = std.testing;
+const testing_allocator = @import("../shared/testing_allocator.zig");
 const Fixture = @import("fake_server.zig").Fixture;
 const login_words = @import("login_words.zig");
 const tool_lookup = @import("../mcp/tool_lookup.zig");
@@ -1185,6 +1199,27 @@ test "an instance's server filter allows the tools of its servers and refuses th
     const query = try lexical_relevance.prepare("echo");
     const found = try c.searchTools(a, .{ .query = &query, .kind = .mcp }, .{}, .{}, refused, null);
     try testing.expectEqual(@as(usize, 0), found.selected_tools.len);
+}
+
+test "a call that names no reader gets the model's envelope, not a command's data" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const configs = [_]mcp_contract.McpServerConfig{.{ .name = "fake", .command = f.server }};
+    var r: Runtime = undefined;
+    try r.start(testing.allocator, testing.io, &configs, &f.inherited, f.options());
+    defer r.deinit();
+    var c: Catalog = undefined;
+    try c.init(testing.allocator, testing.io, &r, .{});
+    defer c.deinit();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    try testing.expect(c.hasTool("mcp_fake_echo", .unrestricted));
+    const result = (try c.callTool(a, "mcp_fake_echo", "{}", 4096, .{})).?;
+    try testing.expectEqual(tool_mcp_runtime.CallStatus.success, result.status);
+    try testing.expect(std.mem.startsWith(u8, result.model_output, "{\"server\":\"fake\","));
 }
 
 test "an MCP server's tools reach the model under fx's names" {
@@ -1491,6 +1526,36 @@ test "a search says why a server it names has no tools, and calls that end say h
     try testing.expect(std.mem.find(u8, slow_in_editor.model_output, "operation_timeout_ms") == null);
 }
 
+fn openSearchNoMatchAllocationFailures(alloc: Allocator, c: *Catalog) !void {
+    const query = try lexical_relevance.prepare("issues");
+    // The page's writer reports a failed allocation as WriteFailed, as in tool_search's searchUnderPressure.
+    var result = c.searchTools(alloc, .{ .query = &query, .kind = .mcp }, .{}, .{}, .unrestricted, null) catch |err| return switch (err) {
+        error.WriteFailed => error.OutOfMemory,
+        else => err,
+    };
+    defer result.deinit(alloc);
+    try testing.expect(std.mem.find(u8, result.model_output, "MCP server 'keyed' needs FX_MCP_HOST_TEST_UNSET set before fx starts.") != null);
+}
+
+test "an open MCP search that matches nothing reports running out of memory and frees its result" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const configs = [_]mcp_contract.McpServerConfig{.{
+        .name = "keyed",
+        .transport = .http,
+        .url = "https://example.invalid/mcp",
+        .bearer_token_env = @constCast("FX_MCP_HOST_TEST_UNSET"),
+    }};
+    var r: Runtime = undefined;
+    try r.start(testing.allocator, testing.io, &configs, &f.inherited, f.options());
+    defer r.deinit();
+    var c: Catalog = undefined;
+    try c.init(testing.allocator, testing.io, &r, .{});
+    defer c.deinit();
+    try testing.checkAllAllocationFailures(testing_allocator.no_resize, openSearchNoMatchAllocationFailures, .{&c});
+}
+
 /// A protocol failure as the host holds it.
 fn failureWith(code: i64, message: []const u8, data: ?[]const u8) runtime_mod.CallResult {
     return .{ .failure = .{ .code = code, .message = message, .data = data } };
@@ -1579,9 +1644,141 @@ test "what the model got before stays the same: an error without data, a -32042,
     // A message with escapes is still the server's text, written as text.
     try testing.expectEqualStrings("MCP protocol error -32603: line one\nline two", try renderedFailure(a, -32603, "\"line one\\nline two\"", null, 4096));
     try testing.expectEqualStrings("MCP protocol error -32042: URL elicitation required", try renderedFailure(a, -32042, "\"URL elicitation required\"", null, 4096));
-    const ok = (try render(a, "srv", "mcp_srv_tool", .{ .result = .{ .content = "[{\"type\":\"text\",\"text\":\"hi\"}]", .structured = null, .is_error = false } }, 4096, .as_sent, .terminal, null)).?;
+    const ok = (try render(a, "srv", "mcp_srv_tool", .{ .result = .{ .content = "[{\"type\":\"text\",\"text\":\"hi\"}]", .structured = null, .is_error = false } }, 4096, .model, .terminal, null)).?;
     try testing.expectEqual(tool_mcp_runtime.CallStatus.success, ok.status);
     try testing.expectEqualStrings("{\"server\":\"srv\",\"tool\":\"mcp_srv_tool\",\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"hi\"}],\"isError\":false}}", ok.model_output);
+}
+
+/// The bridge's limit on one result (`src/core/tooling/mcp_call_capability.zig` `max_result_bytes`).
+const command_result_bytes: usize = 16 * 1024 * 1024;
+
+const CommandCase = struct {
+    content: []const u8,
+    structured: ?[]const u8 = null,
+    is_error: bool = false,
+    max_bytes: usize = command_result_bytes,
+    status: tool_mcp_runtime.CallStatus = .success,
+    data: []const u8,
+};
+
+fn expectCommandData(a: Allocator, case: CommandCase) !void {
+    const got = (try render(a, "srv", "mcp_srv_tool", .{ .result = .{ .content = case.content, .structured = case.structured, .is_error = case.is_error } }, case.max_bytes, .as_sent, .terminal, null)).?;
+    try testing.expectEqualStrings(case.data, got.model_output);
+    try testing.expectEqual(case.status, got.status);
+}
+
+test "a command gets the structured content, else the text items, else the whole result" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try expectCommandData(a, .{ .content = "[{\"type\":\"text\",\"text\":\"hi\"}]", .data = "hi\n" });
+    try expectCommandData(a, .{ .content = "[{\"type\":\"text\",\"text\":\"first\"},{\"type\":\"image\",\"data\":\"iVBORw0KGgo=\",\"mimeType\":\"image/png\"},{\"type\":\"text\",\"text\":\"second\\n\"}]", .data = "first\nsecond\n" });
+    try expectCommandData(a, .{ .content = "[{\"type\":\"text\",\"text\":\"line \\\"one\\\"\\n\\u00e9 \\ud83d\\ude00 \\/ tab\\t\"}]", .data = "line \"one\"\n\u{e9} \u{1f600} / tab\t\n" });
+    try expectCommandData(a, .{ .content = "[{\"type\":\"text\",\"text\":\"ignored\"}]", .structured = "{\"issues\":[1,2]}", .data = "{\"issues\":[1,2]}\n" });
+    try expectCommandData(a, .{ .content = "[]", .structured = "{ \"a\" : [ 1 , 2 ] , \"b\" : { } }", .data = "{\"a\":[1,2],\"b\":{}}\n" });
+    try expectCommandData(a, .{ .content = "[]", .structured = "[1,\"two\"]", .data = "[1,\"two\"]\n" });
+    try expectCommandData(a, .{ .content = "[{\"type\":\"text\",\"text\":\"t\"}]", .structured = "null", .data = "t\n" });
+    try expectCommandData(a, .{ .content = "[{\"type\":\"text\",\"text\":\"bad input\"}]", .is_error = true, .status = .tool_failure, .data = "bad input\n" });
+    // No text: the whole result, with each media item's data left out.
+    try expectCommandData(a, .{ .content = "[]", .data = "{\"content\":[],\"isError\":false}\n" });
+    try expectCommandData(a, .{ .content = "[{\"type\":\"image\",\"data\":\"iVBORw0KGgo=\",\"mimeType\":\"image/png\"}]", .data = "{\"content\":[{\"type\":\"image\",\"mimeType\":\"image/png\",\"delivery\":\"image content\"}],\"isError\":false}\n" });
+    try expectCommandData(a, .{ .content = "[{\"type\":\"resource\",\"resource\":{\"uri\":\"file:///x\",\"text\":\"r\",\"mimeType\":\"text/plain\"}}]", .data = "{\"content\":[{\"type\":\"resource\",\"resource\":{\"uri\":\"file:///x\",\"text\":\"r\",\"mimeType\":\"text/plain\"}}],\"isError\":false}\n" });
+}
+
+test "a command gets a structured result that is only one result string as that text" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // As DeepWiki answers: the text, and the same text wrapped as `result`.
+    try expectCommandData(a, .{ .content = "[{\"type\":\"text\",\"text\":\"# Page: Overview\\n\\nDocs.\"}]", .structured = "{\"result\":\"# Page: Overview\\n\\nDocs.\"}", .data = "# Page: Overview\n\nDocs.\n" });
+    // Anything more, or a result that is not text, stays JSON.
+    try expectCommandData(a, .{ .content = "[{\"type\":\"text\",\"text\":\"5\"}]", .structured = "{\"result\":5}", .data = "{\"result\":5}\n" });
+    try expectCommandData(a, .{ .content = "[]", .structured = "{\"result\":\"a\",\"more\":1}", .data = "{\"result\":\"a\",\"more\":1}\n" });
+    try expectCommandData(a, .{ .content = "[]", .structured = "{\"results\":\"a\"}", .data = "{\"results\":\"a\"}\n" });
+}
+
+test "a command gets text that is binary or not UTF-8 as a note, as the model does" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try expectCommandData(a, .{ .content = "[{\"type\":\"text\",\"text\":\"a\\u0000b\"}]", .data = "binary or non-utf8 tool output omitted (3 bytes)\n" });
+    try expectCommandData(a, .{ .content = "[]", .structured = "{\"s\":\"a\\u0000b\"}", .data = "{\"s\":\"binary or non-utf8 tool output omitted (3 bytes)\"}\n" });
+}
+
+test "a command gets the numbers a server wrote, as it wrote them" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try expectCommandData(a, .{
+        .content = "[]",
+        .structured = "{\"n\":1.10,\"neg\":-0.0,\"long\":0.12345678901234567890123,\"big\":12345678901234567890,\"e\":1e400,\"id\":1}",
+        .data = "{\"n\":1.10,\"neg\":-0.0,\"long\":0.12345678901234567890123,\"big\":12345678901234567890,\"e\":1e400,\"id\":1}\n",
+    });
+}
+
+test "a command's answer the host refuses gets the reason, as the model does" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const deep = try a.alloc(u8, 400);
+    @memset(deep[0..200], '[');
+    @memset(deep[200..], ']');
+    try expectCommandData(a, .{ .content = "[{\"text\":\"x\"}]", .status = .protocol_failure, .data = "MCP protocol failure: InvalidContent" });
+    try expectCommandData(a, .{ .content = "[{\"type\":\"text\",\"text\":\"x\\ud800y\"}]", .status = .protocol_failure, .data = "MCP protocol failure: InvalidEnvelope" });
+    try expectCommandData(a, .{ .content = "[]", .structured = deep, .status = .protocol_failure, .data = "MCP protocol failure: the server's reply is nested deeper than fx accepts (128 levels)" });
+}
+
+test "a command's answer whose envelope is over the limit gets its text, cut to fit like the model's" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // A structured result and its text copy, with other spacing: the copy, as the server wrote it.
+    try expectCommandData(a, .{
+        .content = "[{\"type\":\"text\",\"text\":\"{ \\\"blob\\\": \\\"qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq\\\" }\"}]",
+        .structured = "{\"blob\":\"qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq\"}",
+        .max_bytes = 220,
+        .data = "{ \"blob\": \"qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq\" }\n",
+    });
+    try expectCommandData(a, .{
+        .content = "[{\"type\":\"text\",\"text\":\"0123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789\"}]",
+        .max_bytes = 260,
+        .data = "0123456789012345678901234\n... [mcp tool result truncated for srv/mcp_srv_tool: original 293 bytes; cap is 260 bytes]\n",
+    });
+    try expectCommandData(a, .{
+        .content = "[{\"type\":\"text\",\"text\":\"0123456789012345678901234567890123456789\"}]",
+        .max_bytes = 10,
+        .data = "\n... [mcp tool result truncated for srv/mcp_srv_tool: original 143 bytes; cap is 10 bytes]\n",
+    });
+}
+
+/// A content array with one text item of `text_bytes` plain bytes, in `a`.
+fn plainTextContent(a: Allocator, text_bytes: usize) ![]const u8 {
+    const prefix = "[{\"type\":\"text\",\"text\":\"";
+    const suffix = "\"}]";
+    const content = try a.alloc(u8, prefix.len + text_bytes + suffix.len);
+    @memcpy(content[0..prefix.len], prefix);
+    @memset(content[prefix.len..][0..text_bytes], 'p');
+    @memcpy(content[prefix.len + text_bytes ..], suffix);
+    return content;
+}
+
+test "a command's data costs a small multiple of its answer, not a copy for each step" {
+    const text_bytes = 4 * 1024 * 1024;
+    const content = try plainTextContent(testing.allocator, text_bytes);
+    defer testing.allocator.free(content);
+    // Every byte the call's arena asks for, as the bridge's arena does.
+    var counted: testing_allocator.LiveBytes = .{ .child = std.heap.page_allocator };
+    var arena: std.heap.ArenaAllocator = .init(counted.allocator());
+    defer arena.deinit();
+    const got = (try render(arena.allocator(), "srv", "mcp_srv_tool", .{ .result = .{ .content = content, .structured = null, .is_error = false } }, command_result_bytes, .as_sent, .terminal, null)).?;
+    try expectPeakAtMost(counted.peak, 4 * text_bytes);
+    try testing.expectEqual(text_bytes + 1, got.model_output.len);
+}
+
+fn expectPeakAtMost(peak_bytes: usize, limit_bytes: usize) !void {
+    if (peak_bytes <= limit_bytes) return;
+    std.debug.print("the call's arena asked for {d} bytes, over its limit of {d}\n", .{ peak_bytes, limit_bytes });
+    return error.TestPeakOverLimit;
 }
 
 const RefusingSurface = struct {
@@ -1971,6 +2168,33 @@ test "a tool the engine skips for its inputSchema takes no name: the model gets 
         try testing.expectEqualStrings("a", built[0].original_name);
         try testing.expectEqualStrings("the good one", built[0].description);
     }
+}
+
+test "a tool whose description is only whitespace gets the placeholder, as a tool with none does" {
+    const gpa = testing.allocator;
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var list = try dropped_tools.listOf(gpa, &.{
+        "{\"name\":\"none\",\"inputSchema\":{\"type\":\"object\"}}",
+        "{\"name\":\"spaces\",\"description\":\"   \",\"inputSchema\":{\"type\":\"object\"}}",
+        "{\"name\":\"breaks\",\"description\":\"\\n\\u000b\",\"inputSchema\":{\"type\":\"object\"}}",
+        "{\"name\":\"mixed\",\"description\":\"\\t\\r\\n\\u000c \",\"inputSchema\":{\"type\":\"object\"}}",
+        "{\"name\":\"words\",\"description\":\" Reads a file.\\n\",\"inputSchema\":{\"type\":\"object\"}}",
+    });
+    defer list.deinit(gpa);
+    var listed: [5]runtime_mod.Tool = undefined;
+    try testing.expectEqual(listed.len, list.len());
+    for (&listed, 0..) |*item, k| item.* = .{ .name = list.get(k).name, .raw = list.get(k).raw };
+    var c: Catalog = undefined;
+    c.names = .init(gpa);
+    defer c.names.deinit();
+    c.builtins = .{};
+    const built = try c.build(a, "srv", &listed);
+    try testing.expectEqual(@as(usize, 5), built.len);
+    for (built[0..4]) |tool| try testing.expectEqualStrings("MCP tool", tool.description);
+    // A description with words keeps its own text. Help trims it; the model's schema trims only its end, and only before the server's instructions.
+    try testing.expectEqualStrings(" Reads a file.\n", built[4].description);
 }
 
 test "a call the server answers with a 401 tells the model it refused the login, in the server's quoted words" {

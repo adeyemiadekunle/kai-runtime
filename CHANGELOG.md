@@ -6,12 +6,9 @@ Changes on the Kai runtime fork (adeyemiadekunle/kai-runtime) since the fx 0.0.1
 
 ### Upstream sync
 
-- Integrated the first 272 upstream commits through `4b50f5fd5` (75 first-parent merges). This is a checkpoint toward `0ad557780`, not the full upstream sync.
-- This checkpoint includes session forks, saved output and tool rows, subagent steering and replay, and clearer MCP login and tool-visibility messages. Keeps Kai’s TLS trust-root handling and release identification.
-- Integrated 2,037 more upstream commits through `2a906e7dd` (450 additional first-parent merges), including saved execution and ACP session and tool updates. The fork retains Kai's TLS trust-root handling, subagent limits, release workflows, and output-limit recovery. Another 4,243 upstream commits through `0ad557780` remain.
-- When a host disables project configuration, Kai now ignores the workspace's native and Claude hook files. User-owned profile hooks still follow the user's settings and the existing trust checks.
-- Integrated 587 more upstream commits through `3d977c36`, for a total of 2,896. This brings upstream's shared TLS and saved per-turn reasoning into the fork while keeping its sandbox restrictions and output-limit recovery. Another 3,656 upstream commits through `0ad557780` remain.
-- Integrated 992 more upstream commits through `a9c548a4`, for a total of 3,888. Includes single-read CA handling, live ACP shell output while preserving Kai shell metadata, and bounded fork release jobs. Another 2,664 upstream commits remain.
+- Synced all 6,552 upstream commits through `0ad557780` (fx 0.0.19). The fork keeps Kai release identification, private release workflows, sandbox and repository-configuration restrictions, background-shell metadata, and the fork's subagent limits. See the upstream 0.0.19 notes below.
+- OpenShell's absolute `SSL_CERT_FILE` works across the shared TLS clients; `SSL_CERT_DIR` remains supported. Disabling project configuration prevents all workspace hook files from loading, while user-owned hooks keep their opt-in and trust settings.
+- The updated journal writes output-limit outcomes as version 6 and still reads earlier Kai version-5 outcomes. Upstream crash-resume records use version 5; output-limited checkpoints retain version 5 in their separate format.
 
 ### New Features
 
@@ -28,7 +25,7 @@ Changes on the Kai runtime fork (adeyemiadekunle/kai-runtime) since the fx 0.0.1
 - A command kept running after the ACP prompt that started it no longer crashes fx (SIGSEGV) when it prints. Its live output went to that prompt's context, which is gone once the prompt returns. A prompt now detaches its context from the commands it started before returning. The command goes on recording its output, which `interact` and `fx/shells` read.
 - Gemini's OpenAI-compatible endpoint works with tools. It sends each tool call whole, with an `id` and no `index`, and ends the reply with `finish_reason: "stop"`, which fx refused as a malformed chunk and a finish that disagreed with its calls. A call without an index is now placed by its `id` (a delta with neither continues the last call), and such a reply's `stop` reads as `tool_calls`. Indexed calls ending in `stop` are still refused. Chat Completions providers in the CLI and libfx's host provider share the fix.
 - Over ACP, the `subagent` tool now lists the agent profiles a subagent can start in (the user's `~/.fx/agents`, and the repository's when `project_config` allows), as `fx` itself does, whenever there is one besides fx's built-in `main` and `agent`. Before, an ACP host's profiles could be started by name, but the model was never told they existed. With only the built-ins, an ACP request is unchanged.
-- An answer the provider cut off at its output limit is no longer replayed as a completed answer. Retrying that turn by ID, after a restart or in the same process, reports `max_output_tokens` instead of `end_turn`. The saved turn records `output_limited`, so a journal or checkpoint holding one is version 5, which fx 0.0.16 and 0.0.17 refuse as newer rather than misread. Journals written by fx 0.0.17 before this fix never recorded the cutoff.
+- An answer the provider cut off at its output limit is no longer replayed as a completed answer. Retrying that turn by ID, after a restart or in the same process, reports `max_output_tokens` instead of `end_turn`. The saved turn records `output_limited`, so a journal holding one is version 6 and its checkpoint is version 5. Older fx readers without this support refuse them as newer rather than misread them. Journals written by fx 0.0.17 before this fix never recorded the cutoff.
 - HTTPS trusts the authorities named by `SSL_CERT_FILE` and each absolute directory in `SSL_CERT_DIR`, besides the system store. fx read only the system store's fixed paths, so a sandbox that terminates TLS to add a provider's key (OpenShell names its per-sandbox CA in `SSL_CERT_FILE`) or a TLS-inspecting corporate proxy failed every model request with a handshake error. Trusted certificates normally augment the system store. A valid absolute CA file can stand in for an unavailable system store; an invalid nonempty `SSL_CERT_FILE` now fails with an explicit error. Relative and unreadable directory entries are ignored. Model, web fetch, permission review and upgrade requests share it.
 - `printf` with data that starts with `--` takes the shell path instead of running `/usr/bin/printf` directly, which on uutils read it as an option (the upstream repair, backported).
 - Merged upstream `adeyemiadekunle/kai` changes through commit `170f50e4` (931 commits): shared MCP server processes, subagent and shell cancellation and steering repairs, crash diagnostics, `max` reasoning effort, and structured `Refusal` handling (preserving `max_subagents` enforcement through `Refusal.too_many_subagents`).
@@ -69,9 +66,72 @@ Changes on the Kai runtime fork (adeyemiadekunle/kai-runtime) since the fx 0.0.1
 
 - Merged the remaining 212 commits from `adeyemiadekunle/kai` through Fx `v0.0.18` (`6196071`). Review the ACP and permission changes in the release notes below when updating consumers.
 
-## 0.0.18
+## 0.0.19
 
 <!-- release:start -->
+
+**fx ships four new built-in themes. It now updates automatically and auto-recovers from a crashed turn. The resume picker lists a large profile 19× faster, in 0.40 s instead of 7.75 s.**
+
+### New Features
+
+- fx ships four named themes with light and dark variants, and `/theme` switches between them and your themes in `~/.fx/themes`.
+- `fx login` asks which provider to sign in to when it runs in a terminal.
+- A custom model connection can get its token from a program you name, with the `command` auth type.
+- `/trust` approves the MCP servers in a folder's `.mcp.json`, and fx says when a folder has servers that wait for it.
+- With `experimental.sandbox_execution` on, shell commands can run in a Vercel Sandbox, and fx finds the team and project itself.
+- Personal keyboard shortcuts bind a key to a command or a model preset, such as `fx config set shortcuts.ctrl+f /fast`.
+- `fx ask --stream-events` writes a JSON Lines event for each turn, tool call, and result as it happens.
+- A subagent that waits for approval asks its parent, and a wait that only you can resolve shows as a card in your view.
+- `subagent close` closes several subagents in one call.
+- `/copy` offers the commands, code blocks, tables, and other parts of your recent replies as targets.
+- With `experimental.monitor` on, the agent can watch a background command's new output, such as a CI watch, without polling.
+- ACP clients can run `/compact` and continue a turn that a crash or an upgrade restart stopped.
+- In Rex, fx sets up session resume by itself and names the Rex session after the chat title.
+- Cmd+V attaches a copied screenshot in Ghostty and kitty, and Ctrl+V pastes text when the clipboard has no image.
+- A libfx host can stop a running turn at its next safe point with `turn.yield()` and continue it later.
+
+### Improvements
+
+- The libfx Node addon ships 29% to 32% smaller on Linux.
+- On a profile with 16,105 sessions, the resume picker lists every session in 0.40 s instead of 7.75 s.
+- fx restarts for an update by itself when it is idle, and Ctrl+G can upgrade during a running turn.
+- Queued prompts and working subagents carry across a Ctrl+G restart, and a second Ctrl+G cancels a waiting restart.
+- After a crash, `fx -c` and `/resume` continue the stopped turn as the same turn, without asking first.
+- A safety review that fails for a network reason is sent again for up to two minutes before fx asks you.
+- `fx mcp call` waits its turn when fx is busy instead of failing, with up to 16 calls at once.
+- `fx acp` answers `initialize` about 180 ms sooner on AI Gateway, because it loads the model catalog in the background.
+- fx says which tools it left out of an MCP server's list, and why, and `/mcp` marks servers that are still loading.
+- `/effort` filters as you type, and `/usage` has a search like the other menus.
+- fx warns when it ignores `FX_GATEWAY_BASE_URL`.
+- `/trace` records sign-in refreshes, cache use, time to first output, and the provider of each model call.
+
+### Bug Fixes
+
+- Opening a session from the picker no longer freezes the screen.
+- A gateway connection that stops answering fails after 45 seconds and is resent, instead of waiting about 33 minutes on macOS or 15 on Linux.
+- When the terminal closes or hangs up, fx exits quietly and saves every running turn for the next launch, also during sign-in.
+- `fx ask` stopped with SIGTERM or SIGHUP continues its turn on the next launch.
+- Esc, Ctrl+C, and Ctrl+D close an open menu instead of exiting fx, and give back your draft.
+- fx no longer adds 10 blank lines when it starts or resumes a session.
+- An image stays in your draft when a subagent closes.
+
+### Security
+
+- `/trace` and crash reports mask secrets more completely, including secrets split across lines and inside URLs, tables, and quoted values.
+- fx wipes sign-in tokens, OAuth codes, and auth headers from memory before it frees them.
+- A paste can no longer answer an approval card or a sign-in prompt by accident, and sign-in pastes stay whole.
+- fx refuses deeply nested JSON from MCP servers, project files, and `fx mcp call` before it parses it.
+- A deny rule also blocks calls to the tool it takes away.
+- URLs with spaces or control characters are refused in MCP and sign-in settings.
+- Tool names, model ids, approval text, and table previews show as terminal-safe text.
+
+### Breaking Changes
+
+- The `startup_scrollback` setting is removed, and fx starts below the shell's output and leaves it on screen.
+
+<!-- release:end -->
+
+## 0.0.18
 
 **Subagents are more reliable. The tool view is refreshed, with one short row per call. Your model's provider can compact long conversations, and replies show each word formatted as it arrives. Shell commands run 3.1× to 4.8× faster.**
 
@@ -160,8 +220,6 @@ Changes on the Kai runtime fork (adeyemiadekunle/kai-runtime) since the fx 0.0.1
 - fx no longer reads the `statusLine` and `notifications` settings; rename them to `status_line` and `sound`.
 - `"*": "deny"`, `"web_fetch": "deny"`, and `"web_fetch": "ask"` now apply to every `web_fetch` call.
 - ACP ends a prompt that the content filter blocks with `stopReason: "refused"` and a message, instead of a `ModelError` JSON-RPC error.
-
-<!-- release:end -->
 
 ## 0.0.17
 

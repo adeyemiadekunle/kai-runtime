@@ -1,8 +1,10 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const auto_classifier = @import("../permissions/auto_classifier.zig");
+const testing_allocator = @import("../shared/testing_allocator.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const types = @import("../shared/types.zig");
+const tool_dispatch = @import("tool_dispatch.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -63,12 +65,11 @@ pub fn terminalActionFieldCorrectionJson(
 pub const terminal_ended_error_code = "TerminalEnded";
 
 pub fn isTerminalEndedFailure(
-    alloc: Allocator,
     output: []const u8,
 ) Allocator.Error!bool {
     var parsed = std.json.parseFromSlice(
         std.json.Value,
-        alloc,
+        tool_dispatch.presentation_scratch_allocator,
         output,
         .{},
     ) catch |err| return switch (err) {
@@ -92,25 +93,21 @@ pub fn isTerminalEndedFailure(
 }
 
 test "terminal ended failures are recognized only by their exact code" {
-    const alloc = std.testing.allocator;
     try std.testing.expect(try isTerminalEndedFailure(
-        alloc,
         "{\"error\":{\"tool\":\"shell\",\"code\":\"TerminalEnded\"}}",
     ));
     try std.testing.expect(!try isTerminalEndedFailure(
-        alloc,
         "{\"error\":{\"tool\":\"shell\",\"code\":\"TerminalSessionLost\"}}",
     ));
-    try std.testing.expect(!try isTerminalEndedFailure(alloc, "TerminalEnded"));
+    try std.testing.expect(!try isTerminalEndedFailure("TerminalEnded"));
 }
 
 pub fn inspectTerminalActionFieldCorrection(
-    alloc: Allocator,
     output: []const u8,
 ) Allocator.Error!?TerminalActionFieldCorrectionView {
     var parsed = std.json.parseFromSlice(
         std.json.Value,
-        alloc,
+        tool_dispatch.presentation_scratch_allocator,
         output,
         .{},
     ) catch |err| return switch (err) {
@@ -175,11 +172,11 @@ pub fn toolPermissionDeniedJson(alloc: Allocator, tool_name: []const u8, reason:
     var out: std.Io.Writer.Allocating = .init(alloc);
     errdefer out.deinit();
     out.writer.writeAll("{\"error\":{\"type\":\"tool_permission_denied\",\"tool_name\":") catch return error.OutOfMemory;
-    std.json.Stringify.value(tool_name, .{}, &out.writer) catch return error.OutOfMemory;
+    text_utils.writeJsonCompact(tool_name, &out.writer) catch return error.OutOfMemory;
     out.writer.writeAll(",\"message\":") catch return error.OutOfMemory;
     writeMaskedJsonString(alloc, &out.writer, permissionDeniedMessage(tool_name, reason)) catch return error.OutOfMemory;
     out.writer.writeAll(",\"reason\":") catch return error.OutOfMemory;
-    std.json.Stringify.value(@tagName(reason), .{}, &out.writer) catch return error.OutOfMemory;
+    text_utils.writeJsonCompact(@tagName(reason), &out.writer) catch return error.OutOfMemory;
     out.writer.writeAll(",\"denied\":true,\"suggestion\":") catch return error.OutOfMemory;
     writeMaskedJsonString(alloc, &out.writer, permissionDeniedSuggestion(reason)) catch return error.OutOfMemory;
     out.writer.writeAll("}}") catch return error.OutOfMemory;
@@ -201,16 +198,16 @@ pub fn toolReviewHeldJson(
     errdefer out.deinit();
     out.writer.writeAll("{\"error\":{\"type\":\"tool_review_held\",\"tool_name\":") catch
         return error.OutOfMemory;
-    std.json.Stringify.value(tool_name, .{}, &out.writer) catch return error.OutOfMemory;
+    text_utils.writeJsonCompact(tool_name, &out.writer) catch return error.OutOfMemory;
     out.writer.writeAll(",\"message\":") catch return error.OutOfMemory;
     writeMaskedJsonString(alloc, &out.writer, heldMessage(tool_name, reason, review_cause)) catch
         return error.OutOfMemory;
     out.writer.writeAll(",\"reason\":") catch return error.OutOfMemory;
-    std.json.Stringify.value(@tagName(reason), .{}, &out.writer) catch
+    text_utils.writeJsonCompact(@tagName(reason), &out.writer) catch
         return error.OutOfMemory;
     if (review_cause) |cause| {
         out.writer.writeAll(",\"review_cause\":") catch return error.OutOfMemory;
-        std.json.Stringify.value(@tagName(cause), .{}, &out.writer) catch
+        text_utils.writeJsonCompact(@tagName(cause), &out.writer) catch
             return error.OutOfMemory;
     }
     out.writer.writeAll(",\"held\":true") catch return error.OutOfMemory;
@@ -291,9 +288,11 @@ fn heldSuggestion(
     review_cause: ?auto_classifier.InvalidReason,
 ) []const u8 {
     if (heldByMalformedResponse(reason, review_cause))
-        return "The action did not run because the reviewer did not return a valid decision. Continue with a different safe action or retry in a later turn.";
+        return "The action did not run because the reviewer did not return a valid decision. Wait, then try the same action again.";
     if (heldByUnreadStoredAnswers(reason, review_cause))
         return "The action did not run because the review could not read all of the user's answers to the earlier question. Ask again with fewer or shorter questions, or continue with a different safe action.";
+    if (reason == .review_unavailable and review_cause == .turn_review_budget_exhausted)
+        return "The action did not run because this turn used all of its safety reviews. Continue with a different safe action or explain the blocker.";
     return permissionDeniedSuggestion(reason);
 }
 
@@ -327,7 +326,7 @@ fn permissionDeniedSuggestion(
         .auto_denied => "The tool did not run. This is a legacy automatic denial; choose a materially different safe action or explain the blocker.",
         .review_caution => "The action did not run. Use the review advice to choose a materially different safe action, or explain why no safe path remains.",
         .review_evidence_incomplete => "The action did not run because safety review could not inspect the complete exact action. Do not retry unchanged; reduce the action or supporting evidence to fit the review limits, or choose a materially different fully inspectable action.",
-        .review_unavailable => "The action did not run because safety review was unavailable. Continue with a different safe action or retry later.",
+        .review_unavailable => "The action did not run because safety review was unavailable. Wait, then try the same action again.",
         .policy_denied => "The tool did not run. Do not retry unchanged; explain the configured policy blocker or use an allowed alternative.",
         .permission_required => "The tool did not run. Noninteractive mode cannot show an approval prompt. Rerun interactively to approve, or configure a narrow permission rule before retrying.",
     };
@@ -346,7 +345,7 @@ pub fn isToolReviewHeldOutput(output: []const u8) bool {
 }
 
 pub fn toolPermissionDenialReason(output: []const u8) ?types.ToolPermissionDenialReason {
-    var parsed = std.json.parseFromSlice(std.json.Value, std.heap.c_allocator, output, .{}) catch return null;
+    var parsed = std.json.parseFromSlice(std.json.Value, tool_dispatch.presentation_scratch_allocator, output, .{}) catch return null;
     defer parsed.deinit();
 
     const root = switch (parsed.value) {
@@ -391,7 +390,7 @@ pub fn toolExecutionFailureJson(alloc: Allocator, failure: ExecutionFailure) All
         out.writer.writeAll(",\"details\":{") catch return error.OutOfMemory;
         for (failure.details, 0..) |detail, i| {
             if (i > 0) out.writer.writeByte(',') catch return error.OutOfMemory;
-            std.json.Stringify.value(detail.name, .{}, &out.writer) catch return error.OutOfMemory;
+            text_utils.writeJsonCompact(detail.name, &out.writer) catch return error.OutOfMemory;
             out.writer.writeByte(':') catch return error.OutOfMemory;
             writeDetailValue(alloc, &out.writer, detail.value) catch return error.OutOfMemory;
         }
@@ -567,7 +566,7 @@ pub fn classifyToolOutput(output: []const u8) ToolOutputClassification {
 }
 
 fn isToolErrorOutputType(output: []const u8, expected_type: []const u8) bool {
-    var parsed = std.json.parseFromSlice(std.json.Value, std.heap.c_allocator, output, .{}) catch return false;
+    var parsed = std.json.parseFromSlice(std.json.Value, tool_dispatch.presentation_scratch_allocator, output, .{}) catch return false;
     defer parsed.deinit();
 
     const root = switch (parsed.value) {
@@ -597,7 +596,7 @@ fn writeDetailValue(alloc: Allocator, writer: *std.Io.Writer, value: DetailValue
 fn writeMaskedJsonString(alloc: Allocator, writer: *std.Io.Writer, value: []const u8) !void {
     const masked = try text_utils.maskSecrets(alloc, value);
     defer if (masked.ptr != value.ptr) alloc.free(masked);
-    try std.json.Stringify.value(masked, .{}, writer);
+    try text_utils.writeJsonCompact(masked, writer);
 }
 
 test "tool permission denied JSON carries stable fields only" {
@@ -630,11 +629,17 @@ test "review response errors distinguish invalid decisions from unavailable tran
         try std.testing.expectEqualStrings(@tagName(cause), detail.get("review_cause").?.string);
         try std.testing.expectEqualStrings("review_unavailable", detail.get("reason").?.string);
         try std.testing.expect(detail.get("held").?.bool);
-        try std.testing.expect(std.mem.find(u8, detail.get("suggestion").?.string, "later turn") != null);
+        try std.testing.expect(std.mem.find(u8, detail.get("suggestion").?.string, "Wait, then try the same action again.") != null);
     }
     const unavailable = try toolReviewHeldJson(alloc, "edit_file", .review_unavailable, null, .transport_transient);
     defer alloc.free(unavailable);
     try std.testing.expect(std.mem.find(u8, unavailable, "Safety reviewer unavailable; action held") != null);
+    // The same action gets a new review later in the turn.
+    try std.testing.expect(std.mem.find(u8, unavailable, "The action did not run because safety review was unavailable. Wait, then try the same action again.") != null);
+    // Once the turn has no reviews left, trying again cannot help.
+    const spent = try toolReviewHeldJson(alloc, "edit_file", .review_unavailable, null, .turn_review_budget_exhausted);
+    defer alloc.free(spent);
+    try std.testing.expect(std.mem.find(u8, spent, "this turn used all of its safety reviews") != null);
     const caution = try toolReviewHeldJson(alloc, "edit_file", .review_caution, "Concrete injection", null);
     defer alloc.free(caution);
     try std.testing.expect(std.mem.find(u8, caution, "Action held after safety review") != null);
@@ -740,7 +745,7 @@ test "denial text says why a tool did not run and what to change" {
         .{
             .reason = .review_unavailable,
             .cause = .completion_text,
-            .expected = "Safety reviewer returned an invalid response; action held. The action did not run because the reviewer did not return a valid decision. Continue with a different safe action or retry in a later turn.",
+            .expected = "Safety reviewer returned an invalid response; action held. The action did not run because the reviewer did not return a valid decision. Wait, then try the same action again.",
         },
         .{
             .reason = .policy_denied,
@@ -964,6 +969,29 @@ test "tool output classification preserves structured and legacy categories" {
         try std.testing.expect(!isToolExecutionFailedOutput(output));
         try std.testing.expect(!isToolOutputError(output));
     }
+}
+
+test "the permission denial reason is parsed on the leak-checked scratch allocator" {
+    const payload = "{\"error\":{\"type\":\"tool_permission_denied\",\"reason\":\"user_denied\"}}";
+    try std.testing.expectEqual(
+        @as(?types.ToolPermissionDenialReason, .user_denied),
+        toolPermissionDenialReason(payload),
+    );
+
+    const saved = testing_allocator.refuse();
+    const reason = toolPermissionDenialReason(payload);
+    testing_allocator.restore(saved);
+    try std.testing.expectEqual(@as(?types.ToolPermissionDenialReason, null), reason);
+}
+
+test "the tool error type is parsed on the leak-checked scratch allocator" {
+    const payload = "{\"error\":{\"type\":\"tool_execution_failed\"}}";
+    try std.testing.expect(isToolExecutionFailedOutput(payload));
+
+    const saved = testing_allocator.refuse();
+    const failed = isToolExecutionFailedOutput(payload);
+    testing_allocator.restore(saved);
+    try std.testing.expect(!failed);
 }
 
 test "malformed tool arguments JSON requests a schema-valid retry" {

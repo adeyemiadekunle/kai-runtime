@@ -1,4 +1,5 @@
 const std = @import("std");
+const fmt_rt = @import("../../core/shared/fmt_rt.zig");
 const testing_allocator = @import("../../core/shared/testing_allocator.zig");
 const builtin_skills = @import("../../builtins/skills.zig");
 const context_limits = @import("../../core/config/context_limits.zig");
@@ -177,20 +178,20 @@ fn renderRawSearch(
             description_limit,
         );
         try out.writer.writeAll("{\"name\":");
-        try std.json.Stringify.value(skill.name, .{}, &out.writer);
+        try text_utils.writeJsonCompact(skill.name, &out.writer);
         try out.writer.writeAll(",\"description\":");
-        try std.json.Stringify.value(skill.description[0..description_end], .{}, &out.writer);
+        try text_utils.writeJsonCompact(skill.description[0..description_end], &out.writer);
         try out.writer.writeAll(",\"location\":");
-        try std.json.Stringify.value(skill.path, .{}, &out.writer);
+        try text_utils.writeJsonCompact(skill.path, &out.writer);
         try out.writer.writeByte('}');
     }
     const items_end = out.written().len;
-    try out.writer.print("],\"count\":{d},\"total_matches\":{d},\"more_available\":{s},\"next_cursor\":", .{
+    try fmt_rt.print(&out.writer, "],\"count\":{d},\"total_matches\":{d},\"more_available\":{s},\"next_cursor\":", .{
         matches.len,
         total_matches,
         if (next_cursor != null) "true" else "false",
     });
-    try std.json.Stringify.value(next_cursor, .{}, &out.writer);
+    try text_utils.writeJsonCompact(next_cursor, &out.writer);
     try out.writer.writeByte('}');
     return .{
         .bytes = try out.toOwnedSlice(),

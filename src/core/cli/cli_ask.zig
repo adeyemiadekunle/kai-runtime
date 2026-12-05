@@ -1,17 +1,17 @@
 const std = @import("std");
 const toolbox = @import("../tooling/toolbox.zig");
-const command_specs = @import("../slash_commands/command_specs.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const std_builtin = @import("builtin");
 const command_admission = @import("../permissions/command_admission.zig");
 const agent_runtime = @import("../agent/agent_runtime.zig");
 const runtime_user_hooks = @import("../agent/runtime/user_hooks.zig");
 const agent_stream_provider = @import("../agent/stream_provider.zig");
-const app_lifecycle = @import("../app/app_lifecycle.zig");
+const startup_state = @import("../config/startup_state.zig");
 const shared_theme = @import("../shared/theme.zig");
+const themes = @import("../themes/themes.zig");
 const ui_render = @import("../../ui/render.zig");
-const ui_terminal = @import("../../ui/terminal/terminal.zig");
-const app_runtime_setup = @import("../app/app_runtime_setup.zig");
+const terminal_hangup = @import("../shared/terminal_hangup.zig");
+const skill_loading = @import("../skills/skill_loading.zig");
 const auth_runtime = @import("../auth/auth_runtime.zig");
 const command_auth = @import("../auth/command_auth.zig");
 const credentials = @import("../auth/credentials.zig");
@@ -26,7 +26,6 @@ const model_catalog = @import("../gateway/model_catalog.zig");
 const provider_set = @import("../gateway/provider_set.zig");
 const process_provider = @import("../execution/process_provider.zig");
 const host = @import("../hosts/host.zig");
-const pathing = @import("../workspace/pathing.zig");
 const workspace_access = @import("../workspace/workspace_access.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const process_group = @import("../shared/process_group.zig");
@@ -39,6 +38,7 @@ const image_attachments = @import("../images/image_attachments.zig");
 const hooks = @import("../hooks/hooks.zig");
 const io_mod = @import("../shared/io.zig");
 const hooks_host = @import("../hooks_host/hooks_host.zig");
+const closer = @import("../agent/runtime/closer.zig");
 const select_watch = @import("../shared/select_watch.zig");
 const shell_snapshot = @import("../terminal/shell_snapshot.zig");
 const session_title_generation = @import("../session/session_title_generation.zig");
@@ -52,21 +52,17 @@ const model_capabilities = @import("../config/model_capabilities.zig");
 const model_provider = @import("../config/model_provider.zig");
 const token_pass = @import("../gateway/token_pass.zig");
 const token_pass_team = @import("../gateway/token_pass_team.zig");
-const token_pass_check = @import("../app/token_pass_check.zig");
+const token_pass_check = @import("../gateway/token_pass_check.zig");
 const builtin_commands = @import("../../builtins/commands.zig");
 const cli_flags = @import("cli_flags.zig");
 const output_contracts = @import("../output/output_contracts.zig");
 const mcp_elicitation_interaction = @import("../mcp/elicitation_interaction.zig");
 const mcp_elicitation = @import("../mcp/elicitation.zig");
-const mcp_access_policy = @import("../mcp/access_policy.zig");
 const mcp_host = @import("../mcp_host/host.zig");
 const mcp_verbs = @import("../mcp_host/verbs.zig");
-const mcp_contract = @import("../mcp/mcp_contract.zig");
 const mode_registry = @import("../modes/mode_registry.zig");
 const permission_auto_classifier = @import("../permissions/auto_classifier.zig");
 const prompt_policy = @import("../config/prompt_policy.zig");
-const auto_classifier_context = @import("../permissions/auto_classifier_context.zig");
-const permission_gate = @import("../permissions/permission_gate.zig");
 const permission_request = @import("../permissions/permission_request.zig");
 const permissions = @import("../permissions/permissions.zig");
 const recovery_policy = @import("../recovery/recovery.zig");
@@ -95,7 +91,6 @@ else
     struct {};
 const builtin_tools = @import("../../builtins/tools.zig");
 const shell_projection = @import("../../builtins/shell_projection.zig");
-const model_tool_schema = @import("../tooling/model_tool_schema.zig");
 const tool_projection_mod = @import("../tooling/tool_projection.zig");
 const tool_admission = @import("../tooling/tool_admission.zig");
 const tool_args = @import("../tooling/tool_args.zig");
@@ -105,10 +100,10 @@ const tool_mcp_runtime = @import("../tooling/tool_mcp_runtime.zig");
 const tool_presentation = @import("../tooling/tool_presentation.zig");
 const tool_result_errors = @import("../tooling/tool_result_errors.zig");
 const tool_runtime = @import("../tooling/tool_runtime.zig");
+const mcp_call_capability = @import("../tooling/mcp_call_capability.zig");
 const sandbox_policy = @import("../runner/runner.zig");
 const host_target = @import("../hosts/target.zig");
 const tool_set_contract = @import("../tooling/tool_set.zig");
-const tool_specs = @import("../tooling/tool_specs.zig");
 const web_fetch_runtime = @import("../tooling/web_fetch_runtime.zig");
 const web_search_runtime = @import("../tooling/web_search_runtime.zig");
 const types = @import("../shared/types.zig");
@@ -144,40 +139,35 @@ const supports_headless_interrupt = switch (std_builtin.target.os.tag) {
 
 const HeadlessInterruptInstallError = error{HeadlessInterruptBusy};
 const headless_interrupt_exit_code: u8 = 130;
-const headless_termination_exit_code: u8 = 143;
 
+/// SIGINT is the user's Ctrl+C, which cancels the turn as Esc does. SIGTERM
+/// and SIGHUP close fx instead: the closer saves every request in flight
+/// marked clean and leaves the turn open for the next launch, then stops the
+/// hook groups and ends fx by the signal (`closer.zig`,
+/// `tests/tla/recovery/HeadlessClose.tla` CloseResumes, InterruptCancels).
 const headless_interrupt = if (supports_headless_interrupt) struct {
     var coordinator_mutex: std.Io.Mutex = .init;
     var coordinator_active = false;
     var cancel_requested = std.atomic.Value(bool).init(false);
-    var requested_signal = std.atomic.Value(u8).init(0);
     var test_after_reset_before_install: if (std_builtin.is_test) ?*const fn () void else void =
         if (std_builtin.is_test) null else {};
     var test_after_restore: if (std_builtin.is_test) ?*const fn () void else void =
         if (std_builtin.is_test) null else {};
 
-    fn handle(signal: std.posix.SIG) callconv(.c) void {
+    fn handle(_: std.posix.SIG) callconv(.c) void {
+        // After a close signal, the closer saves the turn open and ends fx by that signal. A cancel now would end
+        // the turn the close leaves open for the next launch (`tests/tla/recovery/HeadlessClose.tla` CloseResumes).
+        if (closer.closeTaken()) return;
         // Stops the hook groups too, so a hook that runs after the cancel (SessionEnd) ends with the turn (R3.9).
         hooks_host.killLiveGroups();
-        _ = requested_signal.cmpxchgStrong(
-            0,
-            @intCast(@backingInt(signal)),
-            .seq_cst,
-            .seq_cst,
-        );
         cancel_requested.store(true, .seq_cst);
-    }
-
-    fn exitCode() u8 {
-        return switch (@as(std.posix.SIG, @fromBackingInt(@intCast(requested_signal.load(.seq_cst))))) {
-            std.posix.SIG.TERM => headless_termination_exit_code,
-            else => headless_interrupt_exit_code,
-        };
     }
 
     const Scope = struct {
         old_sigint_action: std.posix.Sigaction = undefined,
         old_sigterm_action: std.posix.Sigaction = undefined,
+        /// Null when SIGHUP started ignored and the install left it so.
+        old_sighup_action: ?std.posix.Sigaction = null,
         installed: bool = false,
 
         fn install(enabled: bool) HeadlessInterruptInstallError!Scope {
@@ -186,21 +176,35 @@ const headless_interrupt = if (supports_headless_interrupt) struct {
             defer coordinator_mutex.unlock(io_mod.getIo());
             if (coordinator_active) return error.HeadlessInterruptBusy;
 
-            const action: std.posix.Sigaction = .{
+            const cancel_action: std.posix.Sigaction = .{
                 .handler = .{ .handler = handle },
                 .mask = std.posix.sigemptyset(),
                 .flags = 0,
             };
+            // Without the closer thread, fx still stops the hook groups and
+            // ends by the signal, but saves nothing marked clean.
+            const finish: closer.Finish = hooks_host.exitBySignal;
+            const close_action: std.posix.Sigaction = .{
+                .handler = .{ .handler = if (closer.start(finish)) closer.handler else finish },
+                .mask = std.posix.sigemptyset(),
+                .flags = 0,
+            };
             var scope = Scope{};
-            requested_signal.store(0, .seq_cst);
             cancel_requested.store(false, .seq_cst);
             if (std_builtin.is_test) {
                 if (test_after_reset_before_install) |hook| hook();
             }
-            std.posix.sigaction(std.posix.SIG.INT, &action, &scope.old_sigint_action);
-            std.posix.sigaction(std.posix.SIG.TERM, &action, &scope.old_sigterm_action);
-            // A hang-up has no turn to cancel: it stops the hook groups and ends the process (R3.9).
-            hooks_host.installExitSignals(&hooks_host.hangup_exit_signals);
+            std.posix.sigaction(std.posix.SIG.INT, &cancel_action, &scope.old_sigint_action);
+            std.posix.sigaction(std.posix.SIG.TERM, &close_action, &scope.old_sigterm_action);
+            // A parent that starts fx with SIGHUP ignored, as `nohup` does,
+            // expects fx not to take it.
+            var hup: std.posix.Sigaction = undefined;
+            std.posix.sigaction(std.posix.SIG.HUP, null, &hup);
+            if (hup.handler.handler != std.posix.SIG.IGN) {
+                var old_hup: std.posix.Sigaction = undefined;
+                std.posix.sigaction(std.posix.SIG.HUP, &close_action, &old_hup);
+                scope.old_sighup_action = old_hup;
+            }
             coordinator_active = true;
             scope.installed = true;
             return scope;
@@ -208,22 +212,27 @@ const headless_interrupt = if (supports_headless_interrupt) struct {
 
         fn restore(self: *Scope, redeliver: bool) void {
             if (!self.installed) return;
+            // Before the signals go back, so no close signal lands between.
+            // A run that ends after fx took a close signal, such as one whose
+            // sign-in helper the closer stopped, waits here for the closer to
+            // end fx by the signal (`tests/tla/recovery/HeadlessClose.tla`
+            // OneEnd).
+            closer.claimExit();
             coordinator_mutex.lockUncancelable(io_mod.getIo());
             defer coordinator_mutex.unlock(io_mod.getIo());
             std.debug.assert(coordinator_active);
             std.posix.sigaction(std.posix.SIG.INT, &self.old_sigint_action, null);
             std.posix.sigaction(std.posix.SIG.TERM, &self.old_sigterm_action, null);
-            hooks_host.restoreExitSignals(&hooks_host.hangup_exit_signals);
+            if (self.old_sighup_action) |old| std.posix.sigaction(std.posix.SIG.HUP, &old, null);
             if (std_builtin.is_test) {
                 if (test_after_restore) |hook| hook();
             }
             if (redeliver and cancel_requested.load(.seq_cst)) {
-                const signal: std.posix.SIG = @fromBackingInt(@intCast(requested_signal.load(.seq_cst)));
                 // A cancelled sign-in helper may still be stopping in its own
                 // process group (`tests/tla/process_group/ProcessGroup.tla`
                 // `OwnerStop`).
                 process_group.stopAll();
-                _ = std.c.raise(signal);
+                _ = std.c.raise(std.posix.SIG.INT);
                 // A test's restored handler returns and the test binary goes
                 // on, so later tests must be able to start runs again.
                 if (std_builtin.is_test) process_group.resetStopForTest();
@@ -245,10 +254,6 @@ const headless_interrupt = if (supports_headless_interrupt) struct {
         }
     };
 } else struct {
-    fn exitCode() u8 {
-        return headless_interrupt_exit_code;
-    }
-
     const Scope = struct {
         fn install(_: bool) HeadlessInterruptInstallError!Scope {
             return .{};
@@ -431,6 +436,8 @@ pub const PromptRunResult = struct {
     /// the turn was still saved.
     output_write_failed: bool = false,
     output_reader_gone: bool = false,
+    /// The answer could not be written because the stdout terminal hung up. The run ends with `error.TerminalHungUp`, which exits 129.
+    output_terminal_hung_up: bool = false,
     /// A question found the terminal hung up. The run ends with `error.TerminalHungUp`, which exits 129.
     mcp_terminal_hung_up: bool = false,
     model: []u8 = &.{},
@@ -608,16 +615,17 @@ const PermissionApprovalPromptResult = enum {
 const NotifyAttentionFn = *const fn (?*anyopaque) void;
 const PermissionApprovalPromptFn = *const fn (?*anyopaque, ?*anyopaque, WriteFn, []const u8, ?*anyopaque, NotifyAttentionFn) anyerror!PermissionApprovalPromptResult;
 const IsTtyFn = *const fn (?*anyopaque) bool;
+const StdinHungUpFn = *const fn (?*anyopaque) bool;
 const ReadStdinLineFn = *const fn (?*anyopaque, Allocator) anyerror![]u8;
 /// The final `?[]const u8` is the run's --model, which stands in for a provider without a saved model.
-const LoadStartupStateFn = *const fn (Allocator, oauth_transport.Provider, host.SecretStore, []const u8, usize, ?model_provider.ProviderId, ?[]const u8, []const config_runtime.SettingOverride) anyerror!app_lifecycle.StartupState;
-const LoadStartupStateWithAuthModeFn = *const fn (Allocator, oauth_transport.Provider, host.SecretStore, []const u8, usize, credentials.AuthMode, ?model_provider.ProviderId, ?[]const u8, []const config_runtime.SettingOverride) anyerror!app_lifecycle.StartupState;
+const LoadStartupStateFn = *const fn (Allocator, oauth_transport.Provider, host.SecretStore, []const u8, usize, ?model_provider.ProviderId, ?[]const u8, []const config_runtime.SettingOverride) anyerror!startup_state.StartupState;
+const LoadStartupStateWithAuthModeFn = *const fn (Allocator, oauth_transport.Provider, host.SecretStore, []const u8, usize, credentials.AuthMode, ?model_provider.ProviderId, ?[]const u8, []const config_runtime.SettingOverride) anyerror!startup_state.StartupState;
 const InitializeSessionStoresFn = *const fn (*AskContext) anyerror!void;
 const LoadSkillsFn = *const fn (
     Allocator,
     []const u8,
     skill_contract.RootPolicy,
-) app_runtime_setup.LoadSkillsError!app_runtime_setup.LoadedSkills;
+) skill_loading.LoadSkillsError!skill_loading.LoadedSkills;
 const ProcessQueuedPromptFn = *const fn (*agent_runtime.Agent, *const agent_runtime.AgentRuntimeDeps, ?agent_runtime.SemanticPresentationSink, agent_runtime.LifecycleContext, agent_runtime.Config, worker_runtime.QueuedPrompt) anyerror!void;
 const PersistYoloAcknowledgmentFn = *const fn (Allocator) config_runtime.CommitAttempt;
 
@@ -631,12 +639,13 @@ const RunDeps = struct {
     permission_approval_prompt: PermissionApprovalPromptFn = promptRealPermissionApproval,
     stdin_is_tty: IsTtyFn = realStdinIsTty,
     read_stdin_line: ReadStdinLineFn = readOwnedStdinLine,
+    stdin_hung_up: StdinHungUpFn = realStdinHungUp,
     stdout_is_tty: IsTtyFn = realStdoutIsTty,
     stderr_is_tty: IsTtyFn = realStderrIsTty,
     load_startup_state: LoadStartupStateFn = loadStartupStateDefault,
-    load_startup_state_with_auth_mode: LoadStartupStateWithAuthModeFn = app_lifecycle.loadStartupStateForRunWithOverrides,
+    load_startup_state_with_auth_mode: LoadStartupStateWithAuthModeFn = startup_state.loadStartupStateForRunWithOverrides,
     initialize_session_stores: InitializeSessionStoresFn = initializeSessionStoresDefault,
-    load_skills: LoadSkillsFn = app_runtime_setup.loadSkills,
+    load_skills: LoadSkillsFn = skill_loading.loadSkills,
     context_registry: context_contract.Registry,
     tool_set: tool_set_contract.ToolSet,
     load_mcp_host: ?mcp_host.LoadFn = null,
@@ -767,6 +776,12 @@ const AskContext = struct {
     deps: RunDeps,
     workspace_root: []const u8,
     workspace_access: workspace_access.WorkspaceAccess = .{},
+    /// This run's agent in the `fx mcp call` bridge (`mcpCallAgent`), given
+    /// on first use.
+    mcp_call_agent_id: std.atomic.Value(u32) = .init(0),
+    /// One permission prompt on the terminal at a time: a command's
+    /// `fx mcp call` can ask while the turn asks too.
+    cli_prompt_mutex: std.Io.Mutex = .init,
     /// Guards the fields below against a refresh on the turn's thread while a
     /// subagent's slot thread copies them (`ChildSignIn.capture`).
     credential_mutex: std.Io.Mutex = .init,
@@ -817,7 +832,7 @@ const AskContext = struct {
     managed_executions: managed_execution.Runtime,
     ephemeral_command_replay: command_replay_store.EphemeralStore,
     subagent_host: ?*subagent_tool_host.Runtime = null,
-    loaded_skills: app_runtime_setup.LoadedSkills = .{},
+    loaded_skills: skill_loading.LoadedSkills = .{},
     v2_store: ?session_adapter.Store = null,
     v2: ?*session_adapter.Session = null,
     /// The v2 parent's children (D22), borrowed by `subagent_host`.
@@ -847,6 +862,7 @@ const AskContext = struct {
     /// turn still finishes and is saved; the run then ends on it.
     output_write_failed: bool = false,
     output_reader_gone: bool = false,
+    output_terminal_hung_up: bool = false,
     /// Set (release) when a question found the terminal hung up. Every later question reads it (acquire),
     /// so none is asked on the dead terminal, including one that a command asks on the bridge's task.
     mcp_terminal_hung_up: std.atomic.Value(bool) = .init(false),
@@ -1316,11 +1332,43 @@ const AskContext = struct {
             .interactive = false,
             .lifecycle_view = self.lifecycle_view,
             .lifecycle_scope = self.lifecycleContext().scope,
+            .agent_trace = self.lifecycleContext().agentTrace(),
             .user_turn_id = self.user_turn_id,
         };
         if (self.mcp_host) |h| h.catalog.wire(&tc);
         tc.mcp_input_responder = askInputResponder(@ptrCast(self), self.mcp_elicitation_capabilities, &self.mcp_terminal_hung_up);
+        tc.mcp_call_agent = self.mcpCallAgent();
         return tc;
+    }
+
+    /// What this run's agent lends its commands' `fx mcp call` for their whole
+    /// life: a check and a call built for each request from the run's state
+    /// then. A check that needs a person asks on the terminal when this run
+    /// may, as the run's own prompts do, and is refused as a direct call's is
+    /// when it may not (R5.2).
+    fn mcpCallAgent(self: *AskContext) mcp_call_capability.AgentCapability {
+        return .{ .context = @ptrCast(self), .id = self.mcpCallAgentId(), .open_fn = openMcpCall };
+    }
+
+    fn mcpCallAgentId(self: *AskContext) u32 {
+        const current = self.mcp_call_agent_id.load(.acquire);
+        if (current != 0) return current;
+        const fresh = mcp_call_capability.nextAgentId();
+        return self.mcp_call_agent_id.cmpxchgStrong(0, fresh, .acq_rel, .acquire) orelse fresh;
+    }
+
+    /// Runs on a bridge thread. The sign-in is read and copied under its lock,
+    /// since a refresh on the turn's thread replaces it.
+    fn openMcpCall(raw: *anyopaque, arena: Allocator, opening: mcp_call_capability.Opening) anyerror!mcp_call_capability.Capability {
+        const self: *AskContext = @ptrCast(@alignCast(raw));
+        self.credential_mutex.lockUncancelable(io_mod.getIo());
+        defer self.credential_mutex.unlock(io_mod.getIo());
+        var ctx = cliAdmissionContext(self, &.{}, null);
+        ctx.api_key = try arena.dupe(u8, self.api_key);
+        ctx.gateway_team = if (self.gateway_team) |team| try arena.dupe(u8, team) else null;
+        ctx.account_id = if (self.account_id) |id| try arena.dupe(u8, id) else null;
+        ctx.cancel_flag = null;
+        return tool_runtime.openBridgeRequest(arena, .{ .ctx = ctx }, opening);
     }
 
     fn modelVisibleProjectContext(self: *const AskContext) []const u8 {
@@ -1355,6 +1403,8 @@ const AskContext = struct {
         self.deps.write_stdout(self.deps.stdout_ctx, text) catch |err| {
             if (err == error.OutputReaderGone or err == error.BrokenPipe) {
                 self.output_reader_gone = true;
+            } else if (err == error.TerminalHungUp) {
+                self.output_terminal_hung_up = true;
             } else {
                 self.output_write_failed = true;
             }
@@ -1430,7 +1480,7 @@ fn selectAskOutputMode(opts: OutputModeOptions) OutputMode {
 }
 
 fn interruptStreamResultExitCode(stream_events: bool) u8 {
-    const code = headless_interrupt.exitCode();
+    const code = headless_interrupt_exit_code;
     if (stream_events) {
         debug_trace.logf("cli_ask", "stream result dropped reason=interrupted exit={d}", .{code});
     }
@@ -1750,7 +1800,7 @@ fn runWithParsedOptions(
     }
     // The answer is in the saved session, but the reader never got it.
     if (result.output_reader_gone) return error.OutputReaderGone;
-    if (result.mcp_terminal_hung_up) return error.TerminalHungUp;
+    if (result.mcp_terminal_hung_up or result.output_terminal_hung_up) return error.TerminalHungUp;
     if (result.output_write_failed) return error.OutputWriteFailed;
 
     if (options.json_output or options.stream_events) {
@@ -1761,7 +1811,7 @@ fn runWithParsedOptions(
     }
 
     return if (interrupt_scope.requested())
-        headless_interrupt.exitCode()
+        headless_interrupt_exit_code
     else
         result.exit_code;
 }
@@ -1810,7 +1860,7 @@ pub fn runPrompt(alloc: Allocator, prompt: []const u8, agent: agent_run_flags.Ov
     const result = try runPromptWithRunFlags(alloc, prompt, agent, cfg, context_registry, tool_set, .raw);
     defer result.deinit(alloc);
     if (result.output_reader_gone) return error.OutputReaderGone;
-    if (result.mcp_terminal_hung_up) return error.TerminalHungUp;
+    if (result.mcp_terminal_hung_up or result.output_terminal_hung_up) return error.TerminalHungUp;
     if (result.output_write_failed) return error.OutputWriteFailed;
     return result.exit_code;
 }
@@ -1868,10 +1918,63 @@ fn missingCredentialResult(
     };
 }
 
+const AskExitScope = struct {
+    alloc: Allocator,
+    owned_prompt: ?[]u8 = null,
+    startup: ?*startup_state.StartupState = null,
+    shutdown_command_auth: bool = false,
+    gateway_pool: ?*http_pool.HttpPool = null,
+    owned_resumed_model: ?[]u8 = null,
+    presenter: ?*?ask_presentation.Runtime = null,
+    ctx: ?*AskContext = null,
+    routed_credential: ?*?credentials.Credential = null,
+    token_pass_run: ?*?token_pass_check.Check = null,
+    restored_image_catalog: ?[]types.ImageAttachment = null,
+    current_images: ?[]types.ImageAttachment = null,
+    delete_unreferenced_images: bool = false,
+    authorized_image_catalog: ?[]types.ImageAttachment = null,
+    tool_projection: ?*tool_projection_mod.EffectiveToolProjection = null,
+    context_history: ?[]types.HistoryTurn = null,
+    title_task: ?*session_title_generation.Task = null,
+    toolbox_arena_state: ?*std.heap.ArenaAllocator = null,
+
+    noinline fn release(self: *const AskExitScope) void {
+        if (self.toolbox_arena_state) |arena| arena.deinit();
+        if (self.title_task) |task| completeAskTitleTask(self.ctx.?, task);
+        if (self.context_history) |h| types.freeHistoryTurnSlice(self.alloc, h);
+        if (self.tool_projection) |proj| proj.deinit(self.alloc);
+        if (self.authorized_image_catalog) |cat| types.freeImageAttachmentSlice(self.alloc, cat);
+        if (self.delete_unreferenced_images and !self.ctx.?.prompt_snapshot_committed) {
+            image_attachments.deleteUnreferencedImageSnapshots(self.current_images.?, self.restored_image_catalog.?);
+        }
+        if (self.current_images) |imgs| types.freeImageAttachmentSlice(self.alloc, imgs);
+        if (self.restored_image_catalog) |cat| types.freeImageAttachmentSlice(self.alloc, cat);
+        if (self.token_pass_run) |tp_ptr| {
+            if (tp_ptr.*) |*check| check.finish(self.alloc, "ask_finished");
+        }
+        if (self.routed_credential) |cred_ptr| {
+            if (cred_ptr.*) |*cred| cred.deinit(self.alloc);
+        }
+        if (self.ctx) |c| c.deinit();
+        if (self.presenter) |p_ptr| {
+            if (p_ptr.*) |*value| value.deinit();
+        }
+        if (self.owned_resumed_model) |m| self.alloc.free(m);
+        if (self.gateway_pool) |pool| {
+            if (pool.deinit() == .destroyed) self.alloc.destroy(pool);
+        }
+        if (self.shutdown_command_auth) command_auth.shutdown();
+        if (self.startup) |s| s.deinit(self.alloc);
+        if (self.owned_prompt) |p| self.alloc.free(p);
+    }
+};
+
 fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: ?PermissionMode, initial_cfg: Config, options: RunOptions) !PromptRunResult {
     var cfg = initial_cfg;
+    var scope: AskExitScope = .{ .alloc = alloc };
+    defer scope.release();
     const owned_prompt = try alloc.dupe(u8, prompt);
-    defer alloc.free(owned_prompt);
+    scope.owned_prompt = owned_prompt;
 
     try checkHeadlessCancellation(options.deps);
     // A Ctrl-C ends a startup login refresh that has not sent yet. Once the
@@ -1906,27 +2009,21 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
             options.model_override,
             options.settings_overrides,
         );
-    defer startup.deinit(alloc);
-    defer command_auth.shutdown();
+    scope.startup = &startup;
+    scope.shutdown_command_auth = true;
     try checkHeadlessCancellation(options.deps);
     applyAskThemeChoice(startup.theme);
     cfg.provider_set.definitions = startup.configured_providers.definitions;
-    // Bind gateway chat traffic to a per-process connection pool and warm one
-    // connection in the background while the rest of startup continues.
-    var gateway_pool: ?*http_pool.HttpPool = null;
-    defer if (gateway_pool) |pool| {
-        if (pool.deinit() == .destroyed) alloc.destroy(pool);
-    };
-    if (io_mod.getenv("FX_BENCH") == null and startup.provider == .gateway) {
+    // Bind gateway chat traffic to a per-process connection pool whatever
+    // provider the run starts on, as the terminal does: a resumed session can
+    // still be on AI Gateway. Warm one connection in the background only when
+    // the run starts there.
+    if (io_mod.getenv("FX_BENCH") == null) {
         if (alloc.create(http_pool.HttpPool)) |pool| {
             pool.* = http_pool.HttpPool.init(alloc);
-            gateway_pool = pool;
-            if (cfg.provider_set.gateway.agent_stream) |stream| {
-                var stamped = stream;
-                stamped.context = pool;
-                cfg.provider_set.gateway.agent_stream = stamped;
-            }
-            pool.warmAsync(gateway_client.resolveChatUrlForWarmup(cfg.gateway_chat_url));
+            scope.gateway_pool = pool;
+            cfg.provider_set.useGatewayHttpPool(pool);
+            if (startup.provider == .gateway) pool.warmAsync(gateway_client.resolveChatUrlForWarmup(cfg.gateway_chat_url));
         } else |_| {}
     }
 
@@ -1942,7 +2039,8 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
         var notice_writer: std.Io.Writer.Allocating = .init(alloc);
         defer notice_writer.deinit();
         if (diagnostic.note()) |text| {
-            try notice_writer.writer.print("fx ask: note: {s}", .{text});
+            const label: []const u8 = if (diagnostic.isWarning()) "warning" else "note";
+            try notice_writer.writer.print("fx ask: {s}: {s}", .{ label, text });
         } else {
             try notice_writer.writer.print(
                 "fx ask: config {s}: {s}",
@@ -1956,7 +2054,7 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
         try options.deps.write_stderr(options.deps.stderr_ctx, notice);
     }
 
-    try app_lifecycle.applyWorkspaceLaunch(
+    try startup_state.applyWorkspaceLaunch(
         &startup,
         alloc,
         cfg.additional_directories,
@@ -1977,13 +2075,11 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
         return missingCredentialResult(alloc, options, startup.provider, startup.credential_source_preference);
     }
 
-    var owned_resumed_model: ?[]u8 = null;
-    defer if (owned_resumed_model) |model| alloc.free(model);
     // The presenter outlives the context, so the context joins every subagent before the presenter is freed.
     var presenter: ?ask_presentation.Runtime = null;
-    defer if (presenter) |*value| value.deinit();
+    scope.presenter = &presenter;
     var ctx = AskContext.init(alloc, cfg, options.deps, startup.workspace_root);
-    defer ctx.deinit();
+    scope.ctx = &ctx;
     ctx.use_process_interrupt_flag = options.deps.install_headless_interrupt;
     try ctx.checkCancellation();
     var worker_events_drained = false;
@@ -2045,8 +2141,8 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
         if (startup.model_source == .process_override) {
             ctx.model = startup.selected_model;
         } else if (ctx.requested_resume != null) {
-            owned_resumed_model = try alloc.dupe(u8, ctx.model);
-            ctx.model = owned_resumed_model.?;
+            scope.owned_resumed_model = try alloc.dupe(u8, ctx.model);
+            ctx.model = scope.owned_resumed_model.?;
         }
         // Environment precedence survives resume without rewriting the saved
         // profile preference. CLI flags below remain the final per-run layer.
@@ -2095,11 +2191,19 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
             .fast_mode = ctx.fast_mode,
             .ultrafast_mode = ctx.ultrafast_mode,
         }, options.output_mode == .terminal_no_color);
+        presenter.?.command_rows = .{
+            .registry = ctx.toolRegistry(),
+            .workspace_root = ctx.workspace_root,
+            .sessions = .{ .terminal_client = &ctx.terminal_client, .managed_executions = &ctx.managed_executions },
+        };
         ctx.presenter = &presenter.?;
+        if (presenter.?.themeNotice()) |text| {
+            try presenter.?.pushNotice(.{ .topic = "theme", .tone = .warning, .body = text });
+        }
     }
 
     var routed_credential: ?credentials.Credential = null;
-    defer if (routed_credential) |*credential| credential.deinit(alloc);
+    scope.routed_credential = &routed_credential;
     if (cfg.auth_mode == .host_managed) {
         ctx.api_key = "";
         ctx.gateway_team = null;
@@ -2120,9 +2224,16 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
                 startup.credential_source_preference
             else
                 null;
+            // The same Ctrl-C rule as the startup refresh above: it ends a
+            // resumed session's refresh that has not sent.
+            var routed_transport: oauth_transport.Cancellable = .{
+                .inner = cfg.gateway_provider.oauth_transport,
+                .cancel_flag = startupCancelFlag(options.deps, &never_interrupted),
+                .cancel_until_sent = true,
+            };
             routed_credential = try auth_runtime.prepareCredential(
                 alloc,
-                cfg.gateway_provider.oauth_transport,
+                routed_transport.provider(),
                 cfg.secret_store,
                 ctx.provider,
                 preferred_source,
@@ -2132,6 +2243,9 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
             }
             break :routed &routed_credential.?;
         };
+        // A Ctrl-C after the resumed session's refresh sent ends the run here,
+        // before the Token Pass check or the image catalog starts.
+        try ctx.checkCancellation();
         ctx.api_key = credential.token;
         ctx.gateway_team = credential.gatewayTeam();
         ctx.credential_source = credential.source;
@@ -2148,7 +2262,7 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
     // when nothing chose the model. The check refreshes the saved answer
     // while the turn runs, and waits for it only when fx has none.
     var token_pass_run: ?token_pass_check.Check = null;
-    defer if (token_pass_run) |*check| check.finish(alloc, "ask_finished");
+    scope.token_pass_run = &token_pass_run;
     // Unit tests share the real provider bundles, so a test's check would ask
     // AI Gateway, and a request it walked away from frees into the test
     // allocator after the test ended.
@@ -2195,14 +2309,12 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
     }
 
     const restored_image_catalog = try ctx.session.snapshotImageCatalog(alloc, &.{});
-    defer types.freeImageAttachmentSlice(alloc, restored_image_catalog);
+    scope.restored_image_catalog = restored_image_catalog;
     const restored_image_bounds = try image_attachments.calculate_next_image_id(restored_image_catalog);
 
     const current_images = try types.dupeImageAttachmentSlice(alloc, options.images);
-    defer types.freeImageAttachmentSlice(alloc, current_images);
-    defer if (options.save_session and !ctx.prompt_snapshot_committed) {
-        image_attachments.deleteUnreferencedImageSnapshots(current_images, restored_image_catalog);
-    };
+    scope.current_images = current_images;
+    scope.delete_unreferenced_images = options.save_session;
     if (current_images.len > 0) {
         try ctx.checkCancellation();
         _ = std.math.add(
@@ -2216,7 +2328,7 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
     }
 
     const authorized_image_catalog = try ctx.session.snapshotImageCatalog(alloc, current_images);
-    defer types.freeImageAttachmentSlice(alloc, authorized_image_catalog);
+    scope.authorized_image_catalog = authorized_image_catalog;
 
     try ctx.checkCancellation();
     ctx.loaded_skills = try options.deps.load_skills(
@@ -2255,21 +2367,18 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
         .subagent_available = ctx.subagent_host != null,
         .behind_toolbox = ctx.toolbox_behind.slice(),
     }, session_child_capability != null, ctx.sandbox_policy != null);
-    defer tool_projection.deinit(alloc);
+    scope.tool_projection = &tool_projection;
 
     const context_history = try ctx.session.snapshotHistory(alloc);
-    defer types.freeHistoryTurnSlice(alloc, context_history);
-    const root_user_intent_context = try auto_classifier_context.buildCanonicalRootUserContext(
-        alloc,
-        owned_prompt,
-        ctx.session.agent.history.items,
-    );
-    defer alloc.free(root_user_intent_context);
+    scope.context_history = context_history;
     ctx.active_turn_id = debug_trace.nextTurnId();
     ctx.user_turn_id = ctx.active_turn_id;
 
     const job: worker_runtime.QueuedPrompt = .{
         .turn_id = ctx.active_turn_id,
+        // The user gave `fx ask` this prompt. A report's turn after it takes
+        // the report's author.
+        .author = .user,
         .prompt = owned_prompt,
         .images = current_images,
         .authorized_image_catalog = authorized_image_catalog,
@@ -2282,7 +2391,6 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
         .permission_mode = ctx.permission_mode,
         .history = context_history,
         .unversioned_history_count = ctx.session.unversionedHistoryEnd(),
-        .root_user_intent_context = root_user_intent_context,
         .grants = &.{},
         // process_queued_prompt is synchronous here; AskContext keeps the
         // immutable snapshot allocations alive for the whole call.
@@ -2299,9 +2407,9 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
         owned_prompt,
         options.save_session and ctx.requested_resume == null,
     );
-    defer if (title_task) |task| completeAskTitleTask(&ctx, task);
+    scope.title_task = title_task;
     var toolbox_arena_state = std.heap.ArenaAllocator.init(alloc);
-    defer toolbox_arena_state.deinit();
+    scope.toolbox_arena_state = &toolbox_arena_state;
     const toolbox_mcp_servers = try toolboxMcpServerNames(toolbox_arena_state.allocator(), &ctx);
     const turn_config: agent_runtime.Config = .{
         .system_prompt = cfg.prompt_policy.system_prompt,
@@ -2352,7 +2460,7 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
     // When fx ask's own turn ended because its retry budget ran out, stop
     // waiting and let `ctx.deinit()` cancel and join any running subagents.
     while (ctx.subagent_host) |tree| {
-        try stopTreeOnTerminalHangUp(&ctx, tree, false);
+        try stopTreeOnTerminalHangUp(&ctx, tree, .none);
         if (ctx.retry_budget_exhausted) {
             tree.closeTree();
             break;
@@ -2384,6 +2492,10 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
         try ctx.checkCancellation();
         const history = try ctx.session.snapshotHistory(alloc);
         defer types.freeHistoryTurnSlice(alloc, history);
+        // The images the session holds, as the app's turns get them, so a
+        // message to a subagent names their saved files on this turn too.
+        const image_catalog = try ctx.session.snapshotImageCatalog(alloc, &.{});
+        defer types.freeImageAttachmentSlice(alloc, image_catalog);
         ctx.active_turn_id = turn_id;
         var follow = job;
         follow.turn_id = ctx.active_turn_id;
@@ -2391,10 +2503,10 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
         follow.author = next.author;
         follow.delivery = .continuation;
         follow.images = &.{};
-        follow.authorized_image_catalog = &.{};
+        follow.authorized_image_catalog = image_catalog;
         follow.history = history;
         follow.unversioned_history_count = ctx.session.unversionedHistoryEnd();
-        try stopTreeOnTerminalHangUp(&ctx, tree, true);
+        try stopTreeOnTerminalHangUp(&ctx, tree, .dropped);
         debug_trace.eventf("mailbox", "ask_next_turn", .{ .turn_id = ctx.active_turn_id }, "author={s}", .{@tagName(next.author)});
         // runAskTurn ends the turn the take marked.
         turn_marked = false;
@@ -2409,19 +2521,20 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
     return takePromptRunResult(&ctx, alloc);
 }
 
+/// Whether the mail loop had already taken a queued prompt when the terminal
+/// hung up. A taken prompt is dropped: its turn never runs.
+const QueuedPromptAtHangUp = enum { none, dropped };
+
 /// A terminal that hung up at a tool question ends the whole ask, not only the
 /// child that asked (`tests/tla/cli_hangup/CliHangup.tla` `GoneIsQuiet`).
-fn stopTreeOnTerminalHangUp(ctx: *AskContext, tree: *subagent_tool_host.Runtime, queued_prompt_taken: bool) error{TerminalHungUp}!void {
+/// `tree` is the ask's subagent host, or any value with a `closeTree` method.
+fn stopTreeOnTerminalHangUp(ctx: *AskContext, tree: anytype, queued_prompt: QueuedPromptAtHangUp) error{TerminalHungUp}!void {
     if (!ctx.mcp_terminal_hung_up.load(.acquire)) return;
     tree.closeTree();
-    debug_trace.logf("cli_ask", "terminal hung up: closed the subagent tree, queued_prompt_dropped={} reason=terminal_hung_up", .{queued_prompt_taken});
+    debug_trace.logf("cli_ask", "terminal hung up: closed the subagent tree, queued_prompt_dropped={} reason=terminal_hung_up", .{queued_prompt == .dropped});
     return error.TerminalHungUp;
 }
 
-/// Starts background title generation for a fresh saved session. The task runs
-/// concurrently with the first turn and is applied by `completeAskTitleTask`
-/// on every exit path. The locally derived title remains when generation is
-/// skipped or unavailable.
 /// Runs one of the ask's turns. Returns the ask's result when the turn ends
 /// it early: a permission it cannot ask for, or a failure in JSON output.
 /// `marked` says the worker already marks the turn, as the take of its mail
@@ -2477,6 +2590,10 @@ fn runAskTurn(
     return null;
 }
 
+/// Starts background title generation for a fresh saved session. The task runs
+/// concurrently with the first turn and is applied by `completeAskTitleTask`
+/// on every exit path. The locally derived title remains when generation is
+/// skipped or unavailable.
 fn maybeStartAskTitleTask(
     ctx: *AskContext,
     setting_enabled: bool,
@@ -2634,6 +2751,7 @@ fn takePromptRunResult(ctx: *AskContext, alloc: Allocator) !PromptRunResult {
         .interrupted = ctx.processInterruptRequested(),
         .output_write_failed = ctx.output_write_failed,
         .output_reader_gone = ctx.output_reader_gone,
+        .output_terminal_hung_up = ctx.output_terminal_hung_up,
         .mcp_terminal_hung_up = ctx.mcp_terminal_hung_up.load(.acquire),
         .model = model,
         .resolved_provider = resolved_provider,
@@ -2683,7 +2801,7 @@ fn agentRuntimeDeps(ctx: *AskContext) agent_runtime.AgentRuntimeDeps {
         .release_agent_terminal_lease = releaseAgentTerminalLease,
         .append_runtime_context = appendRuntimeContext,
         .append_static_context = appendStaticContext,
-        .validate_tool_call = validateToolCall,
+        .validate_tool_call_texts = validateToolCallTexts,
         .snapshot_mcp_definition = snapshotMcpDefinition,
         .resolve_unselected_mcp_tool = resolveUnselectedMcpTool,
         .check_tool_availability = checkToolAvailability,
@@ -2753,8 +2871,13 @@ fn refreshGatewayCredential(
         debug_trace.logf("auth", "credential refresh skipped source={t} reason=verified_recently", .{source});
         return null;
     }
+    var transport: oauth_transport.Cancellable = .{
+        .inner = ctx.cfg.gateway_provider.oauth_transport,
+        .cancel_flag = ctx.cancelFlag(),
+        .cancel_until_sent = true,
+    };
     var refreshed = (try auth_runtime.refreshCredentialForAccount(
-        ctx.cfg.gateway_provider.oauth_transport,
+        transport.provider(),
         ctx.alloc,
         source,
         mode,
@@ -2925,12 +3048,12 @@ fn resolveUnselectedMcpTool(raw_ctx: *anyopaque, arena: Allocator, name: []const
     return tool_runtime.resolveUnselectedMcpTool(ctx.toolContext(), arena, name);
 }
 
-fn validateToolCall(raw_ctx: *anyopaque, arena: Allocator, call: ToolCall) !agent_runtime.ToolCallValidationResult {
+fn validateToolCallTexts(raw_ctx: *anyopaque, arena: Allocator, call: ToolCall) !agent_runtime.ToolCallValidationTexts {
     const ctx: *AskContext = @ptrCast(@alignCast(raw_ctx));
     if (try ctx.cfg.mode_registry.toolPolicyDeniedJson(arena, ctx.deps.tool_set, ctx.mode_id, call.name)) |reason| {
-        return .{ .failure = reason };
+        return .{ .result = .{ .failure = reason } };
     }
-    return tool_runtime.validateToolCall(ctx.toolContext(), arena, call);
+    return tool_runtime.validateToolCallTexts(ctx.toolContext(), arena, call);
 }
 
 fn checkToolAvailability(raw_ctx: *anyopaque, arena: Allocator, call: ToolCall) !?[]const u8 {
@@ -2948,7 +3071,8 @@ fn cliAdmissionContext(
         advertised_dynamic_tool_names,
     );
     tool_ctx.permission_review_turn = review_turn;
-    if (cliContextPermissionPromptAllowed(ctx)) {
+    const hung_up_prompt = cliPermissionPromptHungUp(ctx.output_mode, ctx.prompt_permissions, std.Io.File.stdin().handle);
+    if (cliContextPermissionPromptAllowed(ctx) or hung_up_prompt) {
         tool_ctx.permission_prompter = .{
             .context = @ptrCast(ctx),
             .request_fn = requestCliPermission,
@@ -3081,6 +3205,7 @@ fn finishCliPermissionOutcome(
         call,
         "Permission required",
         null,
+        null,
     );
     return failPermissionOutcome(error.NonInteractivePermissionRequired);
 }
@@ -3150,7 +3275,10 @@ fn promptCliPermissionApproval(
     ctx: *AskContext,
     label: []const u8,
 ) !PermissionApprovalPromptResult {
+    if (cliPermissionPromptHungUp(ctx.output_mode, ctx.prompt_permissions, std.Io.File.stdin().handle)) return error.TerminalHungUp;
     if (!cliContextPermissionPromptAllowed(ctx)) return .unavailable;
+    ctx.cli_prompt_mutex.lockUncancelable(io_mod.getIo());
+    defer ctx.cli_prompt_mutex.unlock(io_mod.getIo());
     // The approval prompt writes rows only when it can read an answer, which needs a
     // terminal on stdin. Only then does the presentation restart around it.
     const outside = ctx.presenter != null and (std.Io.File.stdin().isTty(io_mod.getIo()) catch false);
@@ -3180,6 +3308,13 @@ fn cliPermissionPromptAllowed(
         .raw, .terminal, .terminal_no_color => true,
         .json, .stream_events, .quiet => prompt_permissions and stdin_is_tty,
     };
+}
+
+/// Whether a permission prompt that would be allowed on a terminal stdin finds
+/// stdin hung up. Such a prompt ends the run quietly instead of refusing the
+/// action as noninteractive (`tests/tla/cli_hangup/CliHangup.tla` `GoneIsQuiet`).
+fn cliPermissionPromptHungUp(output_mode: OutputMode, prompt_permissions: bool, stdin_fd: std.posix.fd_t) bool {
+    return cliPermissionPromptAllowed(output_mode, prompt_permissions, true) and terminal_hangup.terminalHungUp(stdin_fd);
 }
 
 fn cliContextPermissionPromptAllowed(ctx: *const AskContext) bool {
@@ -3363,6 +3498,7 @@ fn recordToolCallRejected(
     _: Allocator,
     call: ToolCall,
     model_output: []const u8,
+    _: ?[]const u8,
     command_result_json: ?[]const u8,
 ) !void {
     const ctx: *AskContext = @ptrCast(@alignCast(raw_ctx));
@@ -3386,6 +3522,7 @@ fn recordToolCallFailed(
     _: Allocator,
     call: ToolCall,
     model_output: []const u8,
+    _: ?[]const u8,
     command_result_json: ?[]const u8,
 ) !void {
     const ctx: *AskContext = @ptrCast(@alignCast(raw_ctx));
@@ -4528,10 +4665,18 @@ fn askTerminalMcpQuestionAnswers(
     lifecycle_cancel_flag: ?*const std.atomic.Value(bool),
 ) anyerror!?[][]u8 {
     if (!ctx.mcp_elicitation_capabilities.any()) return null;
+    // Checked before the presentation draws, so a terminal that hung up gets none of its rows (`tests/tla/cli_hangup/CliHangup.tla` `GoneIsQuiet`).
+    if (ctx.deps.stdin_hung_up(ctx.deps.stdin_ctx)) {
+        ctx.mcp_terminal_hung_up.store(true, .release);
+        return error.TerminalHungUp;
+    }
     const answers = try alloc.alloc([]u8, entries.len);
     var answered: usize = 0;
     var keep = false;
+    var drop_reason: []const u8 = "error";
     defer if (!keep) {
+        // Answers the user typed are dropped, so the trace names how many and why, never what (RULES.md R3.8).
+        if (answered > 0) debug_trace.logf("cli_ask", "dropped mcp question answers count={d} reason={s}", .{ answered, drop_reason });
         for (answers[0..answered]) |answer| alloc.free(answer);
         alloc.free(answers);
     };
@@ -4540,11 +4685,15 @@ fn askTerminalMcpQuestionAnswers(
     if (ctx.presenter) |presenter| try presenter.beginOutsidePrompt();
     defer if (ctx.presenter) |presenter| presenter.endOutsidePrompt();
     const complete = readAskMcpAnswers(ctx, alloc, entries, answers, &answered, deadline_ms, lifecycle_cancel_flag) catch |err| {
+        drop_reason = if (err == error.TerminalHungUp) "terminal_hung_up" else @errorName(err);
         // Set before the defer above releases the lock, so a question that waits for the lock sees it.
         if (err == error.TerminalHungUp) ctx.mcp_terminal_hung_up.store(true, .release);
         return err;
     };
-    if (!complete) return null;
+    if (!complete) {
+        drop_reason = "input_ended";
+        return null;
+    }
     keep = true;
     return answers;
 }
@@ -4562,6 +4711,8 @@ fn readAskMcpAnswers(
     // Another question may have found the terminal gone while this one waited for the prompt.
     if (ctx.mcp_terminal_hung_up.load(.acquire)) return error.TerminalHungUp;
     for (entries) |entry| {
+        // Checked before each prompt, so a terminal that hung up writes no prompt (`tests/tla/cli_hangup/CliHangup.tla` `GoneIsQuiet`).
+        if (ctx.deps.stdin_hung_up(ctx.deps.stdin_ctx)) return error.TerminalHungUp;
         try ctx.writeStderr("\n");
         try ctx.writeStderr(entry.question);
         try ctx.writeStderr("\n");
@@ -4612,7 +4763,7 @@ fn mapTerminalAnswer(
         if (ordinal > 0 and ordinal <= options.len) {
             try out.writer.print("{{\"option\":{d}}}", .{ordinal - 1});
         } else {
-            try std.json.Stringify.value(.{ .value = trimmed }, .{}, &out.writer);
+            try text_utils.writeJsonCompact(.{ .value = trimmed }, &out.writer);
         }
         return out.toOwnedSlice();
     }
@@ -4713,11 +4864,11 @@ fn readOwnedLine(alloc: Allocator, file: std.Io.File) anyerror![]u8 {
     var read_buffer: [64 * 1024]u8 = undefined;
     var reader = file.reader(io_mod.getIo(), &read_buffer);
     const line = reader.interface.takeDelimiter('\n') catch |err| {
-        if (ui_terminal.lineReadGone(file.handle, err, reader.err)) return error.TerminalHungUp;
+        if (terminal_hangup.lineReadGone(file.handle, err, reader.err)) return error.TerminalHungUp;
         return err;
     };
     const text = line orelse {
-        if (ui_terminal.terminalInputGone(file.handle)) return error.TerminalHungUp;
+        if (terminal_hangup.terminalInputGone(file.handle)) return error.TerminalHungUp;
         return error.EndOfStream;
     };
     return alloc.dupe(u8, text);
@@ -5050,7 +5201,7 @@ fn readPromptFromStdinSourceWithLimit(
 ) ![]u8 {
     const input = switch (stdin) {
         .real => blk: {
-            if (ui_terminal.terminalHungUp(std.Io.File.stdin().handle)) return error.TerminalHungUp;
+            if (terminal_hangup.terminalHungUp(std.Io.File.stdin().handle)) return error.TerminalHungUp;
             if (try std.Io.File.stdin().isTty(io_mod.getIo())) return error.MissingPrompt;
             break :blk try readPromptFromStdin(alloc, resource_byte_limit);
         },
@@ -5085,11 +5236,11 @@ fn readPromptFromFile(alloc: Allocator, file: std.Io.File, resource_byte_limit: 
         error.OutOfMemory => return error.OutOfMemory,
         error.StreamTooLong => return error.PromptResourceLimitExceeded,
         else => {
-            if (ui_terminal.lineReadGone(file.handle, error.ReadFailed, reader_err)) return error.TerminalHungUp;
+            if (terminal_hangup.lineReadGone(file.handle, error.ReadFailed, reader_err)) return error.TerminalHungUp;
             return error.PromptInputReadFailed;
         },
     };
-    if (input.len == 0 and ui_terminal.terminalInputGone(file.handle)) {
+    if (input.len == 0 and terminal_hangup.terminalInputGone(file.handle)) {
         alloc.free(input);
         return error.TerminalHungUp;
     }
@@ -5105,11 +5256,11 @@ fn renderTurnStartEventJson(
     var out: std.Io.Writer.Allocating = .init(alloc);
     errdefer out.deinit();
     try out.writer.writeAll("{\"type\":\"turn_start\",\"session_id\":");
-    try std.json.Stringify.value(session_id, .{}, &out.writer);
+    try text_utils.writeJsonCompact(session_id, &out.writer);
     try out.writer.writeAll(",\"model\":");
-    try std.json.Stringify.value(model, .{}, &out.writer);
+    try text_utils.writeJsonCompact(model, &out.writer);
     try out.writer.writeAll(",\"provider\":");
-    try std.json.Stringify.value(provider, .{}, &out.writer);
+    try text_utils.writeJsonCompact(provider, &out.writer);
     try out.writer.writeAll("}\n");
     return try out.toOwnedSlice();
 }
@@ -5123,11 +5274,11 @@ fn renderToolStartEventJson(
     var out: std.Io.Writer.Allocating = .init(alloc);
     errdefer out.deinit();
     try out.writer.writeAll("{\"type\":\"tool_start\",\"call_id\":");
-    try std.json.Stringify.value(call_id, .{}, &out.writer);
+    try text_utils.writeJsonCompact(call_id, &out.writer);
     try out.writer.writeAll(",\"name\":");
-    try std.json.Stringify.value(name, .{}, &out.writer);
+    try text_utils.writeJsonCompact(name, &out.writer);
     try out.writer.writeAll(",\"target\":");
-    try std.json.Stringify.value(target, .{}, &out.writer);
+    try text_utils.writeJsonCompact(target, &out.writer);
     try out.writer.writeAll("}\n");
     return try out.toOwnedSlice();
 }
@@ -5142,14 +5293,14 @@ fn renderToolEndEventJson(
     var out: std.Io.Writer.Allocating = .init(alloc);
     errdefer out.deinit();
     try out.writer.writeAll("{\"type\":\"tool_end\",\"call_id\":");
-    try std.json.Stringify.value(call_id, .{}, &out.writer);
+    try text_utils.writeJsonCompact(call_id, &out.writer);
     try out.writer.writeAll(",\"name\":");
-    try std.json.Stringify.value(name, .{}, &out.writer);
+    try text_utils.writeJsonCompact(name, &out.writer);
     try out.writer.writeAll(",\"status\":");
-    try std.json.Stringify.value(status, .{}, &out.writer);
+    try text_utils.writeJsonCompact(status, &out.writer);
     if (err_text) |text| {
         try out.writer.writeAll(",\"error\":");
-        try std.json.Stringify.value(text, .{}, &out.writer);
+        try text_utils.writeJsonCompact(text, &out.writer);
     }
     try out.writer.writeAll("}\n");
     return try out.toOwnedSlice();
@@ -5171,43 +5322,42 @@ fn renderFinalJsonResult(alloc: Allocator, result: PromptRunResult) ![]u8 {
 
 fn writeFinalJsonFields(writer: *std.Io.Writer, result: PromptRunResult) !void {
     try writer.writeAll("\"output\":");
-    try std.json.Stringify.value(result.assistant_output, .{}, writer);
+    try text_utils.writeJsonCompact(result.assistant_output, writer);
     try writer.writeAll(",\"final_output\":");
-    try std.json.Stringify.value(result.final_output, .{}, writer);
+    try text_utils.writeJsonCompact(result.final_output, writer);
     try writer.print(",\"exit_code\":{d}", .{result.exit_code});
     try writer.writeAll(",\"model\":");
-    try std.json.Stringify.value(result.model, .{}, writer);
+    try text_utils.writeJsonCompact(result.model, writer);
     if (result.served_model.len > 0) {
         try writer.writeAll(",\"served_model\":");
-        try std.json.Stringify.value(result.served_model, .{}, writer);
+        try text_utils.writeJsonCompact(result.served_model, writer);
     }
     try writer.writeAll(",\"resolved_provider\":");
     if (result.resolved_provider.len > 0) {
-        try std.json.Stringify.value(result.resolved_provider, .{}, writer);
+        try text_utils.writeJsonCompact(result.resolved_provider, writer);
     } else {
         try writer.writeAll("null");
     }
     try writer.writeAll(",\"session_id\":");
-    try std.json.Stringify.value(result.session_id, .{}, writer);
+    try text_utils.writeJsonCompact(result.session_id, writer);
     try writer.print(",\"steps\":{d}", .{result.step_count});
     try writer.writeAll(",\"tool_calls\":[");
     for (result.tool_calls, 0..) |tc, i| {
         if (i > 0) try writer.writeAll(",");
         try writer.writeAll("{\"name\":");
-        try std.json.Stringify.value(tc.name, .{}, writer);
+        try text_utils.writeJsonCompact(tc.name, writer);
         try writer.writeAll(",\"status\":");
-        try std.json.Stringify.value(tc.status, .{}, writer);
+        try text_utils.writeJsonCompact(tc.status, writer);
         if (tc.action) |action| {
             try writer.writeAll(",\"action\":");
-            try std.json.Stringify.value(@tagName(action), .{}, writer);
+            try text_utils.writeJsonCompact(@tagName(action), writer);
         }
         if (tc.error_category) |category| {
             try writer.writeAll(",\"error\":{\"category\":");
-            try std.json.Stringify.value(@tagName(category), .{}, writer);
+            try text_utils.writeJsonCompact(@tagName(category), writer);
             try writer.writeAll(",\"code\":");
-            try std.json.Stringify.value(
+            try text_utils.writeJsonCompact(
                 tc.error_code orelse "tool_failed",
-                .{},
                 writer,
             );
             try writer.writeByte('}');
@@ -5218,14 +5368,14 @@ fn writeFinalJsonFields(writer: *std.Io.Writer, result: PromptRunResult) !void {
         }
         if (tc.ask_question_text) |text| {
             try writer.writeAll(",\"question\":");
-            try std.json.Stringify.value(text, .{}, writer);
+            try text_utils.writeJsonCompact(text, writer);
         }
         if (tc.web_search_completion) |completion| {
             try writer.print(",\"web_search\":{{\"searches\":{d},\"duration_ms\":{d}}}", .{ completion.searches, completion.duration_ms });
         }
         if (tc.web_fetch_completion) |completion| {
             try writer.writeAll(",\"web_fetch\":{\"url\":");
-            try std.json.Stringify.value(completion.url(), .{}, writer);
+            try text_utils.writeJsonCompact(completion.url(), writer);
             try writer.print(",\"bytes\":{d},\"status\":{d},\"duration_ms\":{d},\"cache_hit\":{s},\"artifact\":\"{s}\"}}", .{
                 completion.bytes,
                 completion.status,
@@ -5247,12 +5397,12 @@ fn writeFinalJsonFields(writer: *std.Io.Writer, result: PromptRunResult) !void {
             if (i > 0) try writer.writeByte(',');
             try writer.writeAll("{\"name\":");
             if (entry.name) |name| {
-                try std.json.Stringify.value(name, .{}, writer);
+                try text_utils.writeJsonCompact(name, writer);
             } else {
                 try writer.writeAll("null");
             }
             try writer.writeAll(",\"id\":");
-            try std.json.Stringify.value(entry.id, .{}, writer);
+            try text_utils.writeJsonCompact(entry.id, writer);
             try writer.writeAll(",\"usage\":");
             try writeUsageJson(writer, entry.usage);
             try writer.writeByte('}');
@@ -5261,7 +5411,7 @@ fn writeFinalJsonFields(writer: *std.Io.Writer, result: PromptRunResult) !void {
     }
     if (result.error_code) |error_code| {
         try writer.writeAll(",\"error\":");
-        try std.json.Stringify.value(error_code, .{}, writer);
+        try text_utils.writeJsonCompact(error_code, writer);
     }
     if (result.auth_failure) |failure| {
         try writer.writeAll(",\"auth_failure\":");
@@ -5280,11 +5430,11 @@ fn writeFinalJsonFields(writer: *std.Io.Writer, result: PromptRunResult) !void {
     for (result.notices, 0..) |notice, i| {
         if (i > 0) try writer.writeByte(',');
         try writer.writeAll("{\"topic\":");
-        try std.json.Stringify.value(notice.topic, .{}, writer);
+        try text_utils.writeJsonCompact(notice.topic, writer);
         try writer.writeAll(",\"tone\":");
-        try std.json.Stringify.value(notice.tone, .{}, writer);
+        try text_utils.writeJsonCompact(notice.tone, writer);
         try writer.writeAll(",\"text\":");
-        try std.json.Stringify.value(notice.text, .{}, writer);
+        try text_utils.writeJsonCompact(notice.text, writer);
         try writer.writeByte('}');
     }
     try writer.writeByte(']');
@@ -5297,9 +5447,9 @@ fn writeFinalJsonFields(writer: *std.Io.Writer, result: PromptRunResult) !void {
 /// so a count reads the same wherever it sits.
 fn writeUsageJson(writer: *std.Io.Writer, usage: types.Usage) !void {
     try writer.writeAll("{\"input_tokens\":");
-    try std.json.Stringify.value(usage.input_tokens, .{}, writer);
+    try text_utils.writeJsonCompact(usage.input_tokens, writer);
     try writer.writeAll(",\"output_tokens\":");
-    try std.json.Stringify.value(usage.output_tokens, .{}, writer);
+    try text_utils.writeJsonCompact(usage.output_tokens, writer);
     // Present only when the provider reports caching, so a missing count
     // never reads as zero cached tokens.
     if (usage.cache_read_tokens) |tokens| try writer.print(",\"cache_read_tokens\":{d}", .{tokens});
@@ -5319,7 +5469,7 @@ fn toCorePermissionMode(mode: anytype) PermissionMode {
     };
 }
 
-fn takeCorePermissionRules(_: Allocator, startup: *app_lifecycle.StartupState) !types.PermissionRuleSet {
+fn takeCorePermissionRules(_: Allocator, startup: *startup_state.StartupState) !types.PermissionRuleSet {
     return startup.takePermissionRules();
 }
 
@@ -5332,14 +5482,19 @@ fn applyAskThemeChoice(settings_theme: ?[]const u8) void {
     if (io_mod.getenv("FX_THEME")) |value| {
         if (value.len > 0) configured = value;
     }
-    const choice = if (configured) |value| shared_theme.classifyValue(value) else null;
-    if (choice) |selected| switch (selected) {
-        .pin_light, .pin_dark => {
-            shared_theme.setSource(null, true);
-            ui_render.initTheme(selected == .pin_light, null);
+    const value = if (configured) |text| themes.parseValue(text) orelse return else return;
+    switch (value) {
+        inline .light, .dark => |_, tag| {
+            shared_theme.setSource(null, if (tag == .light) .light else .dark);
+            ui_render.initTheme(tag == .light, null);
         },
-        .custom => |name| shared_theme.setSource(name, false),
-    };
+        .off => {
+            shared_theme.setSource(null, .off);
+            ui_render.applyTheme(shared_theme.off(false), null);
+        },
+        .named => |name| shared_theme.setSource(name, .none),
+        .fx => {},
+    }
 }
 
 fn loadStartupStateDefault(
@@ -5351,8 +5506,8 @@ fn loadStartupStateDefault(
     provider_override: ?model_provider.ProviderId,
     model_override: ?[]const u8,
     settings_overrides: []const config_runtime.SettingOverride,
-) !app_lifecycle.StartupState {
-    return app_lifecycle.loadStartupStateForRunWithOverrides(
+) !startup_state.StartupState {
+    return startup_state.loadStartupStateForRunWithOverrides(
         alloc,
         transport,
         secret_store,
@@ -5387,7 +5542,7 @@ fn promptRealPermissionApproval(
 ) !PermissionApprovalPromptResult {
     const zio = io_mod.getIo();
     const stdin_tty = std.Io.File.stdin().isTty(zio) catch false;
-    if (ui_terminal.terminalHungUp(std.Io.File.stdin().handle)) return error.TerminalHungUp;
+    if (terminal_hangup.terminalHungUp(std.Io.File.stdin().handle)) return error.TerminalHungUp;
     if (!stdin_tty) return .unavailable;
 
     try write_stderr(stderr_ctx, "fx wants to run:\n  ");
@@ -5398,10 +5553,10 @@ fn promptRealPermissionApproval(
     var read_buf: [256]u8 = undefined;
     var reader = std.Io.File.stdin().reader(zio, &read_buf);
     const line = reader.interface.takeDelimiter('\n') catch |err| {
-        if (ui_terminal.lineReadGone(std.posix.STDIN_FILENO, err, reader.err)) return error.TerminalHungUp;
+        if (terminal_hangup.lineReadGone(std.posix.STDIN_FILENO, err, reader.err)) return error.TerminalHungUp;
         return .deny;
     };
-    if (line == null and ui_terminal.terminalInputGone(std.posix.STDIN_FILENO)) return error.TerminalHungUp;
+    if (line == null and terminal_hangup.terminalInputGone(std.posix.STDIN_FILENO)) return error.TerminalHungUp;
     const answer = std.mem.trim(u8, line orelse "", " \t\r\n");
     if (answer.len == 1 and (answer[0] == 'y' or answer[0] == 'Y')) return .approve;
     return .deny;
@@ -5415,13 +5570,18 @@ fn realStdinIsTty(_: ?*anyopaque) bool {
     return std.Io.File.stdin().isTty(io_mod.getIo()) catch false;
 }
 
+fn realStdinHungUp(_: ?*anyopaque) bool {
+    if (comptime host_target.is_wasm) return false;
+    return terminal_hangup.terminalHungUp(std.posix.STDIN_FILENO);
+}
+
 fn realStdoutIsTty(_: ?*anyopaque) bool {
     return std.Io.File.stdout().isTty(io_mod.getIo()) catch false;
 }
 
 fn classifyRealOutputError(fd: std.posix.fd_t, err: anyerror, fallback: anyerror) anyerror {
     if (err == error.BrokenPipe) return error.OutputReaderGone;
-    if (ui_terminal.terminalGone(fd, err)) return error.TerminalHungUp;
+    if (terminal_hangup.terminalGone(fd, err)) return error.TerminalHungUp;
     return fallback;
 }
 
@@ -5576,8 +5736,8 @@ fn testConfig() Config {
     };
 }
 
-fn testMissingKeyStartup(alloc: Allocator, _: oauth_transport.Provider, _: host.SecretStore, default_model: []const u8, default_agent_step_limit: usize, _: ?model_provider.ProviderId, _: ?[]const u8, _: []const config_runtime.SettingOverride) !app_lifecycle.StartupState {
-    var state = app_lifecycle.StartupState{ .agent_step_limit = default_agent_step_limit };
+fn testMissingKeyStartup(alloc: Allocator, _: oauth_transport.Provider, _: host.SecretStore, default_model: []const u8, default_agent_step_limit: usize, _: ?model_provider.ProviderId, _: ?[]const u8, _: []const config_runtime.SettingOverride) !startup_state.StartupState {
+    var state = startup_state.StartupState{ .agent_step_limit = default_agent_step_limit };
     errdefer state.deinit(alloc);
     state.workspace_root = try alloc.dupe(u8, "/tmp/fx-test");
     state.selected_model = try alloc.dupe(u8, default_model);
@@ -5585,8 +5745,8 @@ fn testMissingKeyStartup(alloc: Allocator, _: oauth_transport.Provider, _: host.
     return state;
 }
 
-fn testPresentKeyStartup(alloc: Allocator, _: oauth_transport.Provider, _: host.SecretStore, default_model: []const u8, default_agent_step_limit: usize, _: ?model_provider.ProviderId, _: ?[]const u8, _: []const config_runtime.SettingOverride) !app_lifecycle.StartupState {
-    var state = app_lifecycle.StartupState{ .agent_step_limit = default_agent_step_limit };
+fn testPresentKeyStartup(alloc: Allocator, _: oauth_transport.Provider, _: host.SecretStore, default_model: []const u8, default_agent_step_limit: usize, _: ?model_provider.ProviderId, _: ?[]const u8, _: []const config_runtime.SettingOverride) !startup_state.StartupState {
+    var state = startup_state.StartupState{ .agent_step_limit = default_agent_step_limit };
     errdefer state.deinit(alloc);
     state.workspace_root = try alloc.dupe(u8, "/tmp/fx-test");
     state.credential = .{
@@ -5598,13 +5758,13 @@ fn testPresentKeyStartup(alloc: Allocator, _: oauth_transport.Provider, _: host.
     return state;
 }
 
-fn testMissingKeyAcknowledgedStartup(alloc: Allocator, transport: oauth_transport.Provider, secret_store: host.SecretStore, default_model: []const u8, default_agent_step_limit: usize, _: ?model_provider.ProviderId, _: ?[]const u8, _: []const config_runtime.SettingOverride) !app_lifecycle.StartupState {
+fn testMissingKeyAcknowledgedStartup(alloc: Allocator, transport: oauth_transport.Provider, secret_store: host.SecretStore, default_model: []const u8, default_agent_step_limit: usize, _: ?model_provider.ProviderId, _: ?[]const u8, _: []const config_runtime.SettingOverride) !startup_state.StartupState {
     var state = try testMissingKeyStartup(alloc, transport, secret_store, default_model, default_agent_step_limit, null, null, &.{});
     state.yolo_acknowledged = true;
     return state;
 }
 
-fn testMissingKeyDiagnosticStartup(alloc: Allocator, transport: oauth_transport.Provider, secret_store: host.SecretStore, default_model: []const u8, default_agent_step_limit: usize, _: ?model_provider.ProviderId, _: ?[]const u8, _: []const config_runtime.SettingOverride) !app_lifecycle.StartupState {
+fn testMissingKeyDiagnosticStartup(alloc: Allocator, transport: oauth_transport.Provider, secret_store: host.SecretStore, default_model: []const u8, default_agent_step_limit: usize, _: ?model_provider.ProviderId, _: ?[]const u8, _: []const config_runtime.SettingOverride) !startup_state.StartupState {
     var state = try testMissingKeyStartup(alloc, transport, secret_store, default_model, default_agent_step_limit, null, null, &.{});
     errdefer state.deinit(alloc);
     state.config_diagnostics = try alloc.alloc(config_runtime.ConfigDiagnostic, 1);
@@ -5615,7 +5775,7 @@ fn testMissingKeyDiagnosticStartup(alloc: Allocator, transport: oauth_transport.
     return state;
 }
 
-fn testPresentKeySavedStartup(alloc: Allocator, transport: oauth_transport.Provider, secret_store: host.SecretStore, default_model: []const u8, default_agent_step_limit: usize, _: ?model_provider.ProviderId, _: ?[]const u8, _: []const config_runtime.SettingOverride) !app_lifecycle.StartupState {
+fn testPresentKeySavedStartup(alloc: Allocator, transport: oauth_transport.Provider, secret_store: host.SecretStore, default_model: []const u8, default_agent_step_limit: usize, _: ?model_provider.ProviderId, _: ?[]const u8, _: []const config_runtime.SettingOverride) !startup_state.StartupState {
     var state = try testPresentKeyStartup(alloc, transport, secret_store, default_model, default_agent_step_limit, null, null, &.{});
     errdefer state.deinit(alloc);
     state.configured_model = try alloc.dupe(u8, default_model);
@@ -5638,9 +5798,9 @@ fn testProcessQueuedPromptRecoveryLifecycle(_: *agent_runtime.Agent, deps: *cons
     try std.testing.expect(semantic_presentation == null);
     try std.testing.expectEqual(hooks.ScopeKind.ask, lifecycle.scope.kind);
     // One-second refreshes of the same kind print once.
-    try deps.push_route_recovery_status(deps.ctx, .{ .kind = .waiting, .text = testRecoveryText("Offline · next try in 2s · 0s"), .attempt = 1 });
-    try deps.push_route_recovery_status(deps.ctx, .{ .kind = .waiting, .text = testRecoveryText("Offline · next try in 1s · 1s"), .attempt = 1 });
-    try deps.push_route_recovery_status(deps.ctx, .{ .kind = .retrying, .text = testRecoveryText("Offline · retrying · attempt 2 · 2s"), .attempt = 2 });
+    try deps.push_route_recovery_status(deps.ctx, .{ .kind = .waiting, .text = testRecoveryText("Offline · retrying in 2s (try 2) · 0s"), .attempt = 1 });
+    try deps.push_route_recovery_status(deps.ctx, .{ .kind = .waiting, .text = testRecoveryText("Offline · retrying in 1s (try 2) · 1s"), .attempt = 1 });
+    try deps.push_route_recovery_status(deps.ctx, .{ .kind = .retrying, .text = testRecoveryText("Offline · retrying (try 2) · 2s"), .attempt = 2 });
     try deps.push_event(deps.ctx, .clear_route_recovery_status);
     try deps.push_route_recovery_status(deps.ctx, .{ .kind = .recovered, .attempt = 2 });
     try testPushAssistantText(deps, "assistant text");
@@ -5653,7 +5813,7 @@ fn testProcessQueuedPromptRecoveredThenFailed(_: *agent_runtime.Agent, deps: *co
     const begin = deps.begin_route_recovery_request.?;
     // The first step's request recovers from a 503.
     begin(deps.ctx);
-    try deps.push_route_recovery_status(deps.ctx, .{ .kind = .waiting, .text = testRecoveryText("Gateway error · next try in 1s · attempt 1 · 0s"), .attempt = 1 });
+    try deps.push_route_recovery_status(deps.ctx, .{ .kind = .waiting, .text = testRecoveryText("Gateway error · retrying in 1s (try 2) · 0s"), .attempt = 1 });
     try deps.push_event(deps.ctx, .clear_route_recovery_status);
     try deps.push_route_recovery_status(deps.ctx, .{ .kind = .recovered, .attempt = 2 });
     // The second step's request fails with HTTP 400 on its first try.
@@ -5666,7 +5826,7 @@ fn testProcessQueuedPromptRetryAdmissionFailure(_: *agent_runtime.Agent, deps: *
     try std.testing.expect(semantic_presentation == null);
     try deps.push_route_recovery_status(deps.ctx, .{
         .kind = .waiting,
-        .text = testRecoveryText("Gateway error · next try in 4s · attempt 1 · 0s"),
+        .text = testRecoveryText("Gateway error · retrying in 4s (try 2) · 0s"),
         .attempt = 1,
     });
     try deps.push_route_recovery_status(deps.ctx, .{
@@ -5813,7 +5973,7 @@ var test_initialize_session_store_calls: usize = 0;
 var test_image_preflight_startup_calls: usize = 0;
 var test_image_preflight_process_calls: usize = 0;
 
-fn testCountImagePreflightStartup(alloc: Allocator, transport: oauth_transport.Provider, secret_store: host.SecretStore, default_model: []const u8, default_agent_step_limit: usize, _: ?model_provider.ProviderId, _: ?[]const u8, _: []const config_runtime.SettingOverride) !app_lifecycle.StartupState {
+fn testCountImagePreflightStartup(alloc: Allocator, transport: oauth_transport.Provider, secret_store: host.SecretStore, default_model: []const u8, default_agent_step_limit: usize, _: ?model_provider.ProviderId, _: ?[]const u8, _: []const config_runtime.SettingOverride) !startup_state.StartupState {
     test_image_preflight_startup_calls += 1;
     return testPresentKeyStartup(alloc, transport, secret_store, default_model, default_agent_step_limit, null, null, &.{});
 }
@@ -5878,7 +6038,7 @@ fn testLoadNoSkills(
     _: Allocator,
     _: []const u8,
     _: skill_contract.RootPolicy,
-) app_runtime_setup.LoadSkillsError!app_runtime_setup.LoadedSkills {
+) skill_loading.LoadSkillsError!skill_loading.LoadedSkills {
     return .{};
 }
 
@@ -5886,7 +6046,7 @@ fn testLoadTruncatedSkillsWithDiagnostic(
     alloc: Allocator,
     _: []const u8,
     _: skill_contract.RootPolicy,
-) app_runtime_setup.LoadSkillsError!app_runtime_setup.LoadedSkills {
+) skill_loading.LoadSkillsError!skill_loading.LoadedSkills {
     const skills = try alloc.alloc(skill_runtime.Skill, 1);
     errdefer alloc.free(skills);
     const name = try alloc.dupe(u8, "visible");
@@ -5919,7 +6079,7 @@ fn testLoadTruncatedSkillsWithDiagnostic(
     };
 }
 
-fn testPresentKeyTruncatedSkillCatalogStartup(alloc: Allocator, transport: oauth_transport.Provider, secret_store: host.SecretStore, default_model: []const u8, default_agent_step_limit: usize, _: ?model_provider.ProviderId, _: ?[]const u8, _: []const config_runtime.SettingOverride) !app_lifecycle.StartupState {
+fn testPresentKeyTruncatedSkillCatalogStartup(alloc: Allocator, transport: oauth_transport.Provider, secret_store: host.SecretStore, default_model: []const u8, default_agent_step_limit: usize, _: ?model_provider.ProviderId, _: ?[]const u8, _: []const config_runtime.SettingOverride) !startup_state.StartupState {
     var state = try testPresentKeyNoContextStartup(alloc, transport, secret_store, default_model, default_agent_step_limit, null, null, &.{});
     state.context_limits.skill_catalog_bytes = .{
         .value = .{ .bytes = 0 },
@@ -6090,7 +6250,7 @@ const test_cli_context_registry = context_contract.Registry{ .default_provider =
     .append_transient_fn = TestContextRegistryFixture.appendTransient,
 } };
 
-fn testPresentKeyNoContextStartup(alloc: Allocator, transport: oauth_transport.Provider, secret_store: host.SecretStore, default_model: []const u8, default_agent_step_limit: usize, _: ?model_provider.ProviderId, _: ?[]const u8, _: []const config_runtime.SettingOverride) !app_lifecycle.StartupState {
+fn testPresentKeyNoContextStartup(alloc: Allocator, transport: oauth_transport.Provider, secret_store: host.SecretStore, default_model: []const u8, default_agent_step_limit: usize, _: ?model_provider.ProviderId, _: ?[]const u8, _: []const config_runtime.SettingOverride) !startup_state.StartupState {
     var state = try testPresentKeyStartup(alloc, transport, secret_store, default_model, default_agent_step_limit, null, null, &.{});
     state.context_enabled = false;
     return state;
@@ -6108,7 +6268,13 @@ fn testPromptRunDeps(stdout_capture: *TestCapture, stderr_capture: *TestCapture,
         .context_registry = test_no_context_registry,
         .tool_set = builtin_tools.advertisement_set,
         .process_queued_prompt = testProcessQueuedPrompt,
+        .stdin_hung_up = testStdinNotHungUp,
     };
+}
+
+/// Keeps a test's MCP questions off the test runner's own stdin.
+fn testStdinNotHungUp(_: ?*anyopaque) bool {
+    return false;
 }
 
 fn testPromptRunDepsWithProcess(stdout_capture: *TestCapture, stderr_capture: *TestCapture, process: ProcessQueuedPromptFn) RunDeps {
@@ -6229,12 +6395,14 @@ test "fx ask deps validate malformed registered calls" {
     const deps = agentRuntimeDeps(&ctx);
     try deps.finalize_turn(deps.ctx, 8, .completed, null);
     try std.testing.expectEqual(@as(usize, 0), ctx.worker.worker_events.items.len);
-    const validate = deps.validate_tool_call orelse return error.TestExpectedEqual;
-    const result = try validate(deps.ctx, alloc, .{
+    const validate = deps.validate_tool_call_texts orelse return error.TestExpectedEqual;
+    const texts = try validate(deps.ctx, alloc, .{
         .id = "fetch",
         .name = "web_fetch",
         .arguments_json = "{\"url\":1}",
     });
+    defer if (texts.display_output) |display| alloc.free(display);
+    const result = texts.result;
     defer alloc.free(result.failure);
     try std.testing.expectEqualStrings("web_fetch field \"url\" must be a string", result.failure);
 }
@@ -6296,12 +6464,12 @@ test "CLI prompt projection configures web search then blocks native execution" 
         try std.testing.expectEqualStrings("stale-key", live.api_key);
     }
 
-    const validate = deps.validate_tool_call orelse return error.TestExpectedEqual;
-    const validation = try validate(deps.ctx, arena, .{
+    const validate = deps.validate_tool_call_texts orelse return error.TestExpectedEqual;
+    const validation = (try validate(deps.ctx, arena, .{
         .id = "search",
         .name = "web_search",
         .arguments_json = "{\"query\":\"x\"}",
-    });
+    })).result;
     try std.testing.expectEqualStrings("web_search field \"query\" must contain at least two characters", validation.failure);
     {
         var live = try ctx.web_search_runtime.inputsSnapshot(alloc);
@@ -6523,12 +6691,14 @@ test "fx ask deps reject malformed native web_search calls" {
     defer ctx.deinit();
 
     const deps = agentRuntimeDeps(&ctx);
-    const validate = deps.validate_tool_call orelse return error.TestExpectedEqual;
-    const result = try validate(deps.ctx, alloc, .{
+    const validate = deps.validate_tool_call_texts orelse return error.TestExpectedEqual;
+    const texts = try validate(deps.ctx, alloc, .{
         .id = "search",
         .name = "web_search",
         .arguments_json = "{\"query\":\"x\"}",
     });
+    defer if (texts.display_output) |display| alloc.free(display);
+    const result = texts.result;
     defer alloc.free(result.failure);
     try std.testing.expectEqualStrings("web_search field \"query\" must contain at least two characters", result.failure);
 }
@@ -7120,10 +7290,10 @@ test "stdin prompt reader propagates allocation failure" {
 }
 
 test "a prompt read on a revoked terminal is a hang-up, not a failed read" {
-    const shell_runtime = @import("../../ui/shell_runtime.zig");
-    if (!shell_runtime.supports_test_pty) return error.SkipZigTest;
+    const test_pty = @import("../shared/test_pty.zig");
+    if (!test_pty.supports_test_pty) return error.SkipZigTest;
 
-    const pty = try shell_runtime.TestPty.open();
+    const pty = try test_pty.TestPty.open();
     var master: ?std.Io.File = .{ .handle = pty.master, .flags = .{ .nonblocking = false } };
     defer if (master) |file| file.close(io_mod.getIo());
     const slave: std.Io.File = .{ .handle = pty.slave, .flags = .{ .nonblocking = false } };
@@ -7135,10 +7305,10 @@ test "a prompt read on a revoked terminal is a hang-up, not a failed read" {
 }
 
 test "an MCP question line read on a revoked terminal is a hang-up, not an empty answer" {
-    const shell_runtime = @import("../../ui/shell_runtime.zig");
-    if (!shell_runtime.supports_test_pty) return error.SkipZigTest;
+    const test_pty = @import("../shared/test_pty.zig");
+    if (!test_pty.supports_test_pty) return error.SkipZigTest;
 
-    const pty = try shell_runtime.TestPty.open();
+    const pty = try test_pty.TestPty.open();
     var master: ?std.Io.File = .{ .handle = pty.master, .flags = .{ .nonblocking = false } };
     defer if (master) |file| file.close(io_mod.getIo());
     const slave: std.Io.File = .{ .handle = pty.slave, .flags = .{ .nonblocking = false } };
@@ -7447,6 +7617,7 @@ test "fx ask captures stop for the run's cancel, not for a subagent report that 
     // worker frees what it queues with `std.heap.c_allocator`.
     const queue_alloc = std.heap.c_allocator;
     try ctx.worker.admitInteractivePrompt(queue_alloc, .{
+        .author = .child,
         .prompt = try queue_alloc.dupe(u8, "report"),
         .images = &.{},
         .model = try queue_alloc.dupe(u8, "model"),
@@ -7539,7 +7710,7 @@ fn testLoadStartupStateWithCancellation(
     _: ?model_provider.ProviderId,
     _: ?[]const u8,
     _: []const config_runtime.SettingOverride,
-) !app_lifecycle.StartupState {
+) !startup_state.StartupState {
     const state = try testPresentKeyStartup(
         alloc,
         transport,
@@ -7722,6 +7893,52 @@ test "headless ask redelivers consumed SIGINT after restoring the previous handl
     const later = try process_group.run(std.testing.allocator, std.testing.io, .{ .argv = &.{ "/bin/sh", "-c", "exit 0" } });
     std.testing.allocator.free(later.stdout);
     std.testing.allocator.free(later.stderr);
+}
+
+test "a headless ask run that ends after fx took a close signal waits for the closer, even before its save" {
+    if (comptime !supports_headless_interrupt) return error.SkipZigTest;
+    closer.resetForTest();
+    defer closer.resetForTest();
+    // The handler takes SIGTERM before any closer thread can wake, so the
+    // save has not begun: the moment between the handler and the closer.
+    closer.handler(.TERM);
+    var scope = try headless_interrupt.Scope.install(true);
+    const Restorer = struct {
+        returned: std.atomic.Value(bool) = .init(false),
+        fn run(self: *@This(), run_scope: *headless_interrupt.Scope) void {
+            run_scope.deinit();
+            self.returned.store(true, .seq_cst);
+        }
+    };
+    var restorer = Restorer{};
+    const thread = try std.Thread.spawn(.{}, Restorer.run, .{ &restorer, &scope });
+    while (closer.heldClaimsForTest() == 0 and !restorer.returned.load(.seq_cst)) {
+        // A failed yield only makes this wait look again sooner.
+        std.Thread.yield() catch {};
+    }
+    const held = closer.heldClaimsForTest() == 1 and !restorer.returned.load(.seq_cst);
+    // Gives the claim back, as only a test can, so the restore ends.
+    closer.resetForTest();
+    thread.join();
+    // The run neither ended fx nor gave the signals back.
+    try std.testing.expect(held);
+}
+
+test "a SIGINT after fx took a close signal does not cancel the turn the close leaves open" {
+    if (comptime !supports_headless_interrupt) return error.SkipZigTest;
+    closer.resetForTest();
+    defer closer.resetForTest();
+    closer.handler(.TERM);
+    var scope = try headless_interrupt.Scope.install(true);
+    _ = std.c.raise(std.posix.SIG.INT);
+    const cancelled = headless_interrupt.cancel_requested.load(.seq_cst);
+    // Gives the claim back, as only a test can, so the restore returns.
+    closer.resetForTest();
+    scope.deinit();
+    // `tests/tla/recovery/HeadlessClose.tla` Signal: once the closer took a
+    // close, a later signal changes nothing, so the turn stays open for the
+    // next launch (CloseResumes).
+    try std.testing.expect(!cancelled);
 }
 
 test "headless ask returns nonzero when the restored SIGINT handler returns" {
@@ -8140,7 +8357,7 @@ test "fx ask skips sound notification handlers and terminal bells even when soun
             provider_override: ?model_provider.ProviderId,
             model_override: ?[]const u8,
             settings_overrides: []const config_runtime.SettingOverride,
-        ) !app_lifecycle.StartupState {
+        ) !startup_state.StartupState {
             var state = try testPresentKeyStartup(
                 gpa,
                 transport,
@@ -8268,6 +8485,23 @@ test "fx ask permission prompt policy requires explicit captured-mode opt in and
             ),
         );
     }
+}
+
+test "a permission prompt that stdin would allow is a hang-up only when stdin hung up" {
+    const test_pty = @import("../shared/test_pty.zig");
+    if (!test_pty.supports_test_pty) return error.SkipZigTest;
+
+    const pty = try test_pty.TestPty.open();
+    defer _ = std.c.close(pty.slave);
+    try std.testing.expect(!cliPermissionPromptHungUp(.json, true, pty.slave));
+    try std.testing.expect(!cliPermissionPromptHungUp(.json, false, pty.slave));
+    _ = std.c.close(pty.master);
+    try std.testing.expect(cliPermissionPromptHungUp(.json, true, pty.slave));
+    try std.testing.expect(cliPermissionPromptHungUp(.stream_events, true, pty.slave));
+    try std.testing.expect(cliPermissionPromptHungUp(.quiet, true, pty.slave));
+    try std.testing.expect(cliPermissionPromptHungUp(.terminal, false, pty.slave));
+    try std.testing.expect(!cliPermissionPromptHungUp(.json, false, pty.slave));
+    try std.testing.expect(!cliPermissionPromptHungUp(.quiet, false, pty.slave));
 }
 
 test "fx ask captured permission prompt opt in uses the existing prompter" {
@@ -9688,7 +9922,7 @@ test "fx ask JSON records permission-denied tool calls as error status" {
         .id = "cmd",
         .name = "shell",
         .arguments_json = "{\"action\":\"run\",\"command\":\"printf secret\"}",
-    }, "{\"error\":{\"type\":\"tool_permission_denied\"}}", "{\"kind\":\"command\"}");
+    }, "{\"error\":{\"type\":\"tool_permission_denied\"}}", null, "{\"kind\":\"command\"}");
 
     try std.testing.expectEqual(@as(usize, 1), ctx.tool_call_records.items.len);
     try std.testing.expectEqualStrings("shell", ctx.tool_call_records.items[0].name);
@@ -9784,7 +10018,7 @@ test "fx ask JSON preserves shell action and runtime error identity" {
         .id = "shell-invalid-action",
         .name = "shell",
         .arguments_json = "{\"action\":\"legacy\"}",
-    }, "Invalid shell action", null);
+    }, "Invalid shell action", null, null);
 
     const records = try takeToolCallRecords(&ctx, alloc);
     const result = PromptRunResult{
@@ -9914,7 +10148,7 @@ test "fx ask JSON permission-denied capture is best effort under allocation fail
         .id = "cmd",
         .name = "shell",
         .arguments_json = "{\"action\":\"run\",\"command\":\"printf secret\"}",
-    }, "{\"error\":{\"type\":\"tool_permission_denied\"}}", null);
+    }, "{\"error\":{\"type\":\"tool_permission_denied\"}}", null, null);
 
     try std.testing.expectEqual(@as(usize, 0), ctx.tool_call_records.items.len);
 }
@@ -10410,7 +10644,7 @@ test "fx ask JSON recovery keeps stdout structured and reports progress on stder
     try std.testing.expect(recovery.get("message") == null);
     // A host that cannot redraw prints a status only when its kind or attempt changes.
     try std.testing.expectEqualStrings(
-        "[notice] Offline · next try in 2s · 0s\n[notice] Offline · retrying · attempt 2 · 2s\n",
+        "[notice] Offline · retrying in 2s (try 2) · 0s\n[notice] Offline · retrying (try 2) · 2s\n",
         stderr_capture.bytes.items,
     );
 }
@@ -10460,7 +10694,7 @@ test "fx ask JSON reports the consumed attempt after retry admission failure" {
         "TestProviderSerializationFailed",
         parsed.value.object.get("error").?.string,
     );
-    try std.testing.expect(std.mem.find(u8, stderr_capture.bytes.items, "next try in 4s") != null);
+    try std.testing.expect(std.mem.find(u8, stderr_capture.bytes.items, "retrying in 4s (try 2)") != null);
     try std.testing.expect(std.mem.find(u8, stderr_capture.bytes.items, "stopped after 1 attempt") != null);
 }
 
@@ -11061,11 +11295,11 @@ test "fx ask persists recovery checkpoints via save_recovery_record and append_t
         try deps.append_turn_piece.?(deps.ctx, .{
             .user = .{ .text = @constCast("resume me") },
             .execution = .{},
-            .recovery_record = .{ .save = rec1 },
+            .recovery_record = .{ .save = .{ .record = rec1 } },
         });
-        try std.testing.expect(try save_rec(deps.ctx, .{ .save = rec2 }));
+        try std.testing.expect(try save_rec(deps.ctx, .{ .save = .{ .record = rec2 } }));
         try std.testing.expect(try save_rec(deps.ctx, .clear));
-        try std.testing.expect(try save_rec(deps.ctx, .{ .save = rec2 }));
+        try std.testing.expect(try save_rec(deps.ctx, .{ .save = .{ .record = rec2 } }));
     }
 
     var reopened_store = try session_adapter.Store.open(alloc, home);
@@ -11085,6 +11319,28 @@ const RefusedStderr = struct {
         return error.OutputWriteFailed;
     }
 };
+
+const HungUpStdout = struct {
+    fn write(_: ?*anyopaque, _: []const u8) !void {
+        return error.TerminalHungUp;
+    }
+};
+
+test "an answer write that finds the stdout terminal hung up sets the hang-up flag, not the write failure" {
+    var stdout: TestCapture = .{};
+    defer stdout.deinit(std.testing.allocator);
+    var ctx: AskContext = undefined;
+    ctx.deps = testPromptRunDeps(&stdout, &stdout, testPresentKeyStartup);
+    ctx.deps.write_stdout = HungUpStdout.write;
+    ctx.output_write_failed = false;
+    ctx.output_reader_gone = false;
+    ctx.output_terminal_hung_up = false;
+
+    try std.testing.expectError(error.TerminalHungUp, ctx.writeStdout("answer"));
+    try std.testing.expect(ctx.output_terminal_hung_up);
+    try std.testing.expect(!ctx.output_write_failed);
+    try std.testing.expect(!ctx.output_reader_gone);
+}
 
 test "an MCP question with the terminal already hung up asks nothing and returns TerminalHungUp" {
     var stdout: TestCapture = .{};
@@ -11289,8 +11545,264 @@ test "an MCP question that ends before its last answer returns null and frees th
     try std.testing.expectEqual(@as(usize, 1), stdin.next);
 }
 
+test "an MCP question whose input ends before its first answer returns null and frees its answer list" {
+    const alloc = std.testing.allocator;
+    var stdout_capture = TestCapture{};
+    defer stdout_capture.deinit(alloc);
+    var ctx = AskContext.init(alloc, testConfig(), testPromptRunDeps(&stdout_capture, &stdout_capture, testPresentKeyStartup), "/tmp/workspace");
+    defer ctx.deinit();
+    var stdin: ScriptedStdin = .{ .lines = &.{} };
+    ctx.deps.stdin_ctx = &stdin;
+    ctx.deps.read_stdin_line = ScriptedStdin.read;
+    ctx.presenter = null;
+    ctx.mcp_elicitation_capabilities = .{ .form = true };
+    const entries = [_]types.QuestionBatchEntry{
+        .{ .question = "Team?", .options = &.{} },
+        .{ .question = "Region?", .options = &.{} },
+        .{ .question = "Name?", .options = &.{} },
+    };
+    const answers = try askTerminalMcpQuestionAnswers(&ctx, alloc, &entries, std.math.maxInt(i64), null);
+    try std.testing.expect(answers == null);
+    try std.testing.expectEqual(@as(usize, 0), stdin.next);
+}
+
+test "an MCP question on a stdin that hung up ends before its first prompt, and reads no line" {
+    const alloc = std.testing.allocator;
+    var stdout_capture = TestCapture{};
+    defer stdout_capture.deinit(alloc);
+    var stderr_capture = TestCapture{};
+    defer stderr_capture.deinit(alloc);
+    var ctx = AskContext.init(alloc, testConfig(), testPromptRunDeps(&stdout_capture, &stderr_capture, testPresentKeyStartup), "/tmp/workspace");
+    defer ctx.deinit();
+    var stdin: ScriptedStdin = .{ .lines = &.{"design"} };
+    const HungUp = struct {
+        fn yes(_: ?*anyopaque) bool {
+            return true;
+        }
+    };
+    ctx.deps.stdin_ctx = &stdin;
+    ctx.deps.read_stdin_line = ScriptedStdin.read;
+    ctx.deps.stdin_hung_up = HungUp.yes;
+    ctx.presenter = null;
+    ctx.mcp_elicitation_capabilities = .{ .form = true };
+    const entries = [_]types.QuestionBatchEntry{
+        .{ .question = "Team?", .options = &.{} },
+    };
+    try std.testing.expectError(error.TerminalHungUp, askTerminalMcpQuestionAnswers(&ctx, alloc, &entries, std.math.maxInt(i64), null));
+    try std.testing.expectEqual(@as(usize, 0), stdin.next);
+    try std.testing.expectEqual(@as(usize, 0), stderr_capture.bytes.items.len);
+    try std.testing.expect(ctx.mcp_terminal_hung_up.load(.acquire));
+}
+
+test "an MCP question batch whose stdin hangs up after the first answer writes no second prompt, and frees the first answer" {
+    const alloc = std.testing.allocator;
+    var stdout_capture = TestCapture{};
+    defer stdout_capture.deinit(alloc);
+    var stderr_capture = TestCapture{};
+    defer stderr_capture.deinit(alloc);
+    var ctx = AskContext.init(alloc, testConfig(), testPromptRunDeps(&stdout_capture, &stderr_capture, testPresentKeyStartup), "/tmp/workspace");
+    defer ctx.deinit();
+    var stdin: ScriptedStdin = .{ .lines = &.{ "design", "eu" } };
+    const HungUpAfterFirstLine = struct {
+        fn check(raw_ctx: ?*anyopaque) bool {
+            const script: *ScriptedStdin = @ptrCast(@alignCast(raw_ctx.?));
+            return script.next >= 1;
+        }
+    };
+    ctx.deps.stdin_ctx = &stdin;
+    ctx.deps.read_stdin_line = ScriptedStdin.read;
+    ctx.deps.stdin_hung_up = HungUpAfterFirstLine.check;
+    ctx.presenter = null;
+    ctx.mcp_elicitation_capabilities = .{ .form = true };
+    const entries = [_]types.QuestionBatchEntry{
+        .{ .question = "Team?", .options = &.{} },
+        .{ .question = "Region?", .options = &.{} },
+    };
+    try std.testing.expectError(error.TerminalHungUp, askTerminalMcpQuestionAnswers(&ctx, alloc, &entries, std.math.maxInt(i64), null));
+    try std.testing.expectEqual(@as(usize, 1), stdin.next);
+    try std.testing.expect(std.mem.find(u8, stderr_capture.bytes.items, "Team?") != null);
+    try std.testing.expect(std.mem.find(u8, stderr_capture.bytes.items, "Region?") == null);
+    try std.testing.expect(ctx.mcp_terminal_hung_up.load(.acquire));
+}
+
+test "an MCP question on a stdin that hung up leaves the presentation untouched" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var output = try tmp.dir.createFile(std.testing.io, "ask-mcp-hung-up.log", .{ .read = true });
+    defer output.close(io_mod.getIo());
+    var presenter = try ask_presentation.Runtime.initConfiguredForTest(
+        alloc,
+        .{ .model = "openai/gpt-5" },
+        false,
+        output,
+        .{
+            .rows = 20,
+            .cols = 60,
+            .content_bottom = 20,
+            .divider_top_row = 20,
+            .input_row = 20,
+            .divider_bottom_row = 20,
+            .hint_row = 20,
+        },
+        .{ .row = 1, .col = 1 },
+        true,
+    );
+    defer presenter.deinit();
+    var stdout_capture = TestCapture{};
+    defer stdout_capture.deinit(alloc);
+    var stderr_capture = TestCapture{};
+    defer stderr_capture.deinit(alloc);
+    var ctx = AskContext.init(alloc, testConfig(), testPromptRunDeps(&stdout_capture, &stderr_capture, testPresentKeyStartup), "/tmp/workspace");
+    defer ctx.deinit();
+    const HungUp = struct {
+        fn yes(_: ?*anyopaque) bool {
+            return true;
+        }
+    };
+    ctx.deps.stdin_hung_up = HungUp.yes;
+    ctx.presenter = &presenter;
+    ctx.mcp_elicitation_capabilities = .{ .form = true };
+    const entries = [_]types.QuestionBatchEntry{
+        .{ .question = "Team?", .options = &.{} },
+    };
+    const before = (try output.stat(io_mod.getIo())).size;
+    try std.testing.expectError(error.TerminalHungUp, askTerminalMcpQuestionAnswers(&ctx, alloc, &entries, std.math.maxInt(i64), null));
+    try std.testing.expectEqual(before, (try output.stat(io_mod.getIo())).size);
+    try std.testing.expectEqual(@as(usize, 0), stderr_capture.bytes.items.len);
+    try std.testing.expect(ctx.mcp_terminal_hung_up.load(.acquire));
+}
+
+test "an MCP question batch that drops typed answers traces how many and why, never what" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(arena, tmp.dir, ".");
+    const trace_path = try std.Io.Dir.path.join(arena, &.{ root, "trace.log" });
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "cli_ask");
+
+    var stdout_capture = TestCapture{};
+    defer stdout_capture.deinit(alloc);
+    var ctx = AskContext.init(alloc, testConfig(), testPromptRunDeps(&stdout_capture, &stdout_capture, testPresentKeyStartup), "/tmp/workspace");
+    defer ctx.deinit();
+    ctx.deps.read_stdin_line = ScriptedStdin.read;
+    ctx.presenter = null;
+    ctx.mcp_elicitation_capabilities = .{ .form = true };
+    const entries = [_]types.QuestionBatchEntry{
+        .{ .question = "Team?", .options = &.{} },
+        .{ .question = "Region?", .options = &.{} },
+    };
+
+    // The input ends after one of the two answers.
+    var ended: ScriptedStdin = .{ .lines = &.{"design"} };
+    ctx.deps.stdin_ctx = &ended;
+    try std.testing.expect((try askTerminalMcpQuestionAnswers(&ctx, alloc, &entries, std.math.maxInt(i64), null)) == null);
+
+    // The terminal hangs up after one of the two answers.
+    const HungUpAfterFirstLine = struct {
+        fn check(raw_ctx: ?*anyopaque) bool {
+            const script: *ScriptedStdin = @ptrCast(@alignCast(raw_ctx.?));
+            return script.next >= 1;
+        }
+    };
+    var hung_up: ScriptedStdin = .{ .lines = &.{ "design", "eu" } };
+    ctx.deps.stdin_ctx = &hung_up;
+    ctx.deps.stdin_hung_up = HungUpAfterFirstLine.check;
+    try std.testing.expectError(error.TerminalHungUp, askTerminalMcpQuestionAnswers(&ctx, alloc, &entries, std.math.maxInt(i64), null));
+
+    debug_trace.shutdown();
+    const trace = try tmp.dir.readFileAlloc(io_mod.getIo(), "trace.log", arena, .limited(1 << 16));
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, trace, "[cli_ask] dropped mcp question answers"));
+    try std.testing.expect(std.mem.find(u8, trace, "[cli_ask] dropped mcp question answers count=1 reason=input_ended\n") != null);
+    try std.testing.expect(std.mem.find(u8, trace, "[cli_ask] dropped mcp question answers count=1 reason=terminal_hung_up\n") != null);
+    try std.testing.expect(std.mem.find(u8, trace, "design") == null);
+}
+
+test "an MCP question answered in full returns every answer to its caller" {
+    const alloc = std.testing.allocator;
+    var stdout_capture = TestCapture{};
+    defer stdout_capture.deinit(alloc);
+    var ctx = AskContext.init(alloc, testConfig(), testPromptRunDeps(&stdout_capture, &stdout_capture, testPresentKeyStartup), "/tmp/workspace");
+    defer ctx.deinit();
+    var stdin: ScriptedStdin = .{ .lines = &.{ "design", "eu", "fx" } };
+    ctx.deps.stdin_ctx = &stdin;
+    ctx.deps.read_stdin_line = ScriptedStdin.read;
+    ctx.presenter = null;
+    ctx.mcp_elicitation_capabilities = .{ .form = true };
+    const entries = [_]types.QuestionBatchEntry{
+        .{ .question = "Team?", .options = &.{} },
+        .{ .question = "Region?", .options = &.{} },
+        .{ .question = "Name?", .options = &.{} },
+    };
+    const answers = (try askTerminalMcpQuestionAnswers(&ctx, alloc, &entries, std.math.maxInt(i64), null)) orelse return error.TestExpectedAnswers;
+    defer {
+        for (answers) |answer| alloc.free(answer);
+        alloc.free(answers);
+    }
+    try std.testing.expectEqual(@as(usize, 3), answers.len);
+    try std.testing.expectEqualStrings("design", answers[0]);
+    try std.testing.expectEqualStrings("eu", answers[1]);
+    try std.testing.expectEqualStrings("fx", answers[2]);
+    try std.testing.expectEqual(@as(usize, 3), stdin.next);
+}
+
+const RecordingTree = struct {
+    closed: bool = false,
+
+    fn closeTree(self: *RecordingTree) void {
+        self.closed = true;
+    }
+};
+
+test "a hang-up closes the subagent tree and traces whether a queued prompt was dropped" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(arena, tmp.dir, ".");
+    const trace_path = try std.Io.Dir.path.join(arena, &.{ root, "trace.log" });
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "cli_ask");
+
+    var stdout_capture = TestCapture{};
+    defer stdout_capture.deinit(alloc);
+    var ctx = AskContext.init(alloc, testConfig(), testPromptRunDeps(&stdout_capture, &stdout_capture, testPresentKeyStartup), "/tmp/workspace");
+    defer ctx.deinit();
+    ctx.presenter = null;
+
+    // With no hang-up, the tree keeps running and nothing is traced.
+    var running: RecordingTree = .{};
+    try stopTreeOnTerminalHangUp(&ctx, &running, .dropped);
+    try std.testing.expect(!running.closed);
+
+    ctx.mcp_terminal_hung_up.store(true, .release);
+    var waiting: RecordingTree = .{};
+    try std.testing.expectError(error.TerminalHungUp, stopTreeOnTerminalHangUp(&ctx, &waiting, .none));
+    try std.testing.expect(waiting.closed);
+    var taken: RecordingTree = .{};
+    try std.testing.expectError(error.TerminalHungUp, stopTreeOnTerminalHangUp(&ctx, &taken, .dropped));
+    try std.testing.expect(taken.closed);
+
+    debug_trace.shutdown();
+    const trace = try tmp.dir.readFileAlloc(io_mod.getIo(), "trace.log", arena, .limited(1 << 16));
+    const line = "[cli_ask] terminal hung up: closed the subagent tree, queued_prompt_dropped=";
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, trace, line));
+    const none_at = std.mem.find(u8, trace, line ++ "false reason=terminal_hung_up\n") orelse return error.TestExpectedTraceLine;
+    const dropped_at = std.mem.find(u8, trace, line ++ "true reason=terminal_hung_up\n") orelse return error.TestExpectedTraceLine;
+    // The `.none` stop ran first, so its line comes first.
+    try std.testing.expect(none_at < dropped_at);
+}
+
 test "cli ask output classifier maps closed TestPty EIO to TerminalHungUp and preserves open-file write errors" {
-    const shell_runtime = @import("../../ui/shell_runtime.zig");
+    const test_pty = @import("../shared/test_pty.zig");
     try std.testing.expectEqual(@as(anyerror, error.OutputReaderGone), classifyRealOutputError(-1, error.BrokenPipe, error.OutputWriteFailed));
 
     var tmp = std.testing.tmpDir(.{});
@@ -11299,8 +11811,8 @@ test "cli ask output classifier maps closed TestPty EIO to TerminalHungUp and pr
     defer file.close(io_mod.getIo());
     try std.testing.expectEqual(@as(anyerror, error.OutputWriteFailed), classifyRealOutputError(file.handle, error.InputOutput, error.OutputWriteFailed));
 
-    if (!shell_runtime.supports_test_pty) return error.SkipZigTest;
-    const pty = try shell_runtime.TestPty.open();
+    if (!test_pty.supports_test_pty) return error.SkipZigTest;
+    const pty = try test_pty.TestPty.open();
     var master: ?std.Io.File = .{ .handle = pty.master, .flags = .{ .nonblocking = false } };
     defer if (master) |f| f.close(io_mod.getIo());
     const slave: std.Io.File = .{ .handle = pty.slave, .flags = .{ .nonblocking = false } };
@@ -11593,7 +12105,7 @@ fn testFailStartupAccessDenied(
     _: ?model_provider.ProviderId,
     _: ?[]const u8,
     _: []const config_runtime.SettingOverride,
-) !app_lifecycle.StartupState {
+) !startup_state.StartupState {
     return error.AccessDenied;
 }
 
@@ -11606,7 +12118,7 @@ fn testFailStartupTerminalHungUp(
     _: ?model_provider.ProviderId,
     _: ?[]const u8,
     _: []const config_runtime.SettingOverride,
-) !app_lifecycle.StartupState {
+) !startup_state.StartupState {
     return error.TerminalHungUp;
 }
 
@@ -11619,7 +12131,7 @@ fn testFailStartupInvalidProfile(
     _: ?model_provider.ProviderId,
     _: ?[]const u8,
     _: []const config_runtime.SettingOverride,
-) !app_lifecycle.StartupState {
+) !startup_state.StartupState {
     return error.InvalidProfileConfiguration;
 }
 
@@ -12105,4 +12617,45 @@ test "formatStreamStartTarget abbreviates nested new files under symlinked works
     }, null);
     defer alloc.free(target);
     try std.testing.expectEqualStrings("a/b/c/new.txt", target);
+}
+
+/// Stalls a Codex refresh's token request before its send and sets the turn's
+/// cancel from inside the request, as a Ctrl-C does mid-turn.
+const CancelBeforeGatedCodexSend = struct {
+    cancel: *std.atomic.Value(bool),
+
+    fn provider(self: *CancelBeforeGatedCodexSend) oauth_transport.Provider {
+        return .{ .context = self, .execute_fn = execute };
+    }
+
+    fn execute(raw: ?*anyopaque, _: std.mem.Allocator, request: oauth_transport.Request) !oauth_transport.Response {
+        const self: *CancelBeforeGatedCodexSend = @ptrCast(@alignCast(raw.?));
+        const gate = request.send_gate orelse return error.TestUnexpectedResult;
+        self.cancel.store(true, .seq_cst);
+        if (gate.cancelBeforeSend()) return error.Cancelled;
+        return error.TestUnexpectedResult;
+    }
+};
+
+test "a cancel during an ask mid-turn Codex login refresh ends the refresh as a cancel" {
+    const stored_login_testing = @import("../auth/stored_login_testing.zig");
+    const profile_paths = @import("../shared/profile_paths.zig");
+    const alloc = std.testing.allocator;
+    var home: stored_login_testing.StoredLoginHome = undefined;
+    try home.install(alloc);
+    defer home.deinit();
+    try home.tmp.dir.writeFile(io_mod.getIo(), .{
+        .sub_path = ".fx/" ++ profile_paths.chatgpt_auth_file_name,
+        .data = "{\"version\":1,\"access_token\":\"expired-access\",\"refresh_token\":\"saved-refresh\",\"expires_at_ms\":1,\"account_id\":\"acct_fixture\"}",
+        .flags = .{ .permissions = std.Io.File.Permissions.fromMode(0o600) },
+    });
+    var ctx: AskContext = undefined;
+    ctx.alloc = alloc;
+    ctx.cfg = testConfig();
+    ctx.worker = .{};
+    ctx.use_process_interrupt_flag = false;
+    var refresh: CancelBeforeGatedCodexSend = .{ .cancel = &ctx.worker.worker_cancel_requested };
+    ctx.cfg.gateway_provider.oauth_transport = refresh.provider();
+
+    try std.testing.expectError(error.Cancelled, refreshGatewayCredential(@ptrCast(&ctx), alloc, .chatgpt_subscription, .force, null, null));
 }

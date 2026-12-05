@@ -1,4 +1,6 @@
 const std = @import("std");
+const experiments = @import("../config/experiments.zig");
+const collections = @import("../shared/collections.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
 const project_setting = @import("../config/project_config_setting.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
@@ -30,6 +32,7 @@ pub const ModSkillRoots = if (build_options.libfx) struct {
 const sort_utils = @import("../shared/sort_utils.zig");
 const tool_result_limits = @import("../tooling/tool_result_limits.zig");
 const text_utils = @import("../shared/text_utils.zig");
+const testing_fifo = @import("../shared/testing_fifo.zig");
 
 const Allocator = std.mem.Allocator;
 const catalog_notice_name_count: usize = 8;
@@ -82,10 +85,7 @@ pub const OpenedSkillCandidate = struct {
         if (invalidResourceSegment(segment)) return error.InvalidSkillResourcePath;
 
         const child_segment = segments.next() orelse {
-            return self.dir.openFile(io_mod.getIo(), segment, .{
-                .allow_directory = false,
-                .follow_symlinks = false,
-            });
+            return openResourceFile(self.dir, segment);
         };
         if (invalidResourceSegment(child_segment)) return error.InvalidSkillResourcePath;
 
@@ -104,12 +104,29 @@ pub const OpenedSkillCandidate = struct {
             current_dir = next_dir;
             segment = next_segment;
         }
-        return current_dir.openFile(io_mod.getIo(), segment, .{
-            .allow_directory = false,
-            .follow_symlinks = false,
-        });
+        return openResourceFile(current_dir, segment);
     }
 };
+
+/// Opens a skill resource without following a link. The helper refuses every
+/// non-regular file before it opens, so a FIFO cannot hang fx. A directory and
+/// a symlink keep their earlier errors (IsDir, SymLinkLoop). Any other
+/// non-regular file is InvalidSkillResource, the error the caller gives it.
+fn openResourceFile(dir: std.Io.Dir, name: []const u8) !std.Io.File {
+    return io_mod.openExistingReadOnlyRegularFile(dir, name, .no_follow) catch |err| switch (err) {
+        error.DurablePathUnsafe => return unsafeResourceError(dir, name),
+        else => return err,
+    };
+}
+
+fn unsafeResourceError(dir: std.Io.Dir, name: []const u8) error{ IsDir, SymLinkLoop, InvalidSkillResource } {
+    const stat = dir.statFile(io_mod.getIo(), name, .{ .follow_symlinks = false }) catch return error.InvalidSkillResource;
+    return switch (stat.kind) {
+        .directory => error.IsDir,
+        .sym_link => error.SymLinkLoop,
+        else => error.InvalidSkillResource,
+    };
+}
 
 pub const SkillCandidateOpenResult = union(enum) {
     current: OpenedSkillCandidate,
@@ -185,6 +202,7 @@ fn writeBoundedDiagnosticPath(alloc: Allocator, writer: *std.Io.Writer, path: []
 }
 
 pub fn traceDiagnostics(surface: []const u8, diagnostics: []const SkillDiagnostic) void {
+    if (!debug_trace.isScopeEnabled("skills")) return;
     for (diagnostics) |diagnostic| {
         const path = std.zig.fmtString(diagnostic.path);
         switch (diagnostic.cause) {
@@ -265,13 +283,12 @@ pub const skill_menu_source_filters = [_]SkillMenuSourceFilter{
 pub const SkillMenuOrigin = enum {
     command,
     dollar,
-    slash,
     paste,
 
     pub fn isMention(self: SkillMenuOrigin) bool {
         return switch (self) {
             .dollar, .paste => true,
-            .command, .slash => false,
+            .command => false,
         };
     }
 };
@@ -280,7 +297,6 @@ test "skill menu origins classify mention surfaces exhaustively" {
     try std.testing.expect(SkillMenuOrigin.dollar.isMention());
     try std.testing.expect(SkillMenuOrigin.paste.isMention());
     try std.testing.expect(!SkillMenuOrigin.command.isMention());
-    try std.testing.expect(!SkillMenuOrigin.slash.isMention());
 }
 
 pub const SkillMenuTarget = struct {
@@ -342,7 +358,7 @@ fn collectSkillEntries(
 /// share metadata names. Ordered discovery makes the first logical root the
 /// stable source and display path for each canonical candidate directory.
 const CanonicalSkillPaths = struct {
-    paths: std.StringHashMapUnmanaged(void) = .empty,
+    paths: collections.StringArrayMap(void) = .empty,
 
     fn deinit(self: *CanonicalSkillPaths, alloc: Allocator) void {
         var keys = self.paths.keyIterator();
@@ -372,6 +388,7 @@ const CanonicalSkillPaths = struct {
 /// `deinitModPins`.
 pub fn loadModPinsBeside(alloc: Allocator, skills_dir: []const u8) Allocator.Error!?ModPinsSet {
     if (comptime build_options.libfx) return null;
+    if (!experiments.on(.mods)) return null;
     const mods_dir = (try profile_paths.modsDirBesideSkills(alloc, skills_dir)) orelse return null;
     defer alloc.free(mods_dir);
     return mods.loadModPins(alloc, mods_dir) catch |err| switch (err) {
@@ -1529,13 +1546,25 @@ fn skillMatch(skill: Skill, query: []const u8) ?fuzzy_match.Match {
     });
 }
 
+/// Where the name of the `$` mention whose name starts at `start` in
+/// `text` ends: after the bytes of a skill name, and the `.` and `:` a
+/// mention menu's query can hold. Typed and pasted mentions share it.
+pub fn skillTokenEnd(text: []const u8, start: usize) usize {
+    var end = start;
+    while (end < text.len) : (end += 1) {
+        const byte = text[end];
+        if (!(std.ascii.isAlphanumeric(byte) or byte == '_' or byte == '-' or byte == '.' or byte == ':')) break;
+    }
+    return end;
+}
+
 /// Whether a `$` mention menu stays open for `query`. Sending a prompt ends
 /// a mention at the first byte that cannot continue a skill name
 /// (`matchesSigilSkillAt`), so `$fx-commit.` is a finished mention and Enter
 /// must send it. A query holding such a byte keeps the menu open only for a
 /// skill whose name contains the query as typed, as `$my.sk` does for
-/// `my.skill`.
-fn mentionMenuOpen(skills: []const Skill, query: []const u8) bool {
+/// `my.skill`. A pasted `$name` opens the menu by the same rule.
+pub fn mentionMenuOpen(skills: []const Skill, query: []const u8) bool {
     for (query) |byte| {
         if (!isSkillNameContinuation(byte)) break;
     } else return skillMenuFilterQueryCount(skills, .all, query) > 0;
@@ -1670,9 +1699,12 @@ pub const SkillMenu = struct {
     fn moveVisibleRowsCount(self: *SkillMenu, item_count: usize, delta: i32, visible_rows: u16) bool {
         if (!self.active or item_count == 0) return false;
         const max_rows: u16 = @max(visible_rows, 1);
+        const current: i32 = @intCast(self.selected_index % item_count);
+        // The move starts from the window these rows draw, which differs
+        // from `window_start` when it was set for more rows.
+        self.window_start = list_window.updateEdgeStart(self.window_start, item_count, @intCast(current), max_rows);
         // Clamp at both ends instead of wrapping: at the top the selection
         // stays on the first skill, at the bottom on the last.
-        const current: i32 = @intCast(self.selected_index % item_count);
         var next = current + delta;
         if (next < 0) next = 0;
         if (next >= @as(i32, @intCast(item_count))) next = @as(i32, @intCast(item_count)) - 1;
@@ -1687,22 +1719,29 @@ pub const SkillMenu = struct {
     }
 
     pub fn moveSourceFilter(self: *SkillMenu, items: []const Skill, delta: i32) bool {
-        if (!self.advanceSourceFilter(delta)) return false;
+        if (!self.advanceSourceFilter(items, delta)) return false;
         self.clamp(items);
         return true;
     }
 
-    fn advanceSourceFilter(self: *SkillMenu, delta: i32) bool {
+    /// Moves to the next source with skills, skipping empty ones; `All`
+    /// always counts. Returns false when no other source has any.
+    fn advanceSourceFilter(self: *SkillMenu, items: []const Skill, delta: i32) bool {
         if (!self.active) return false;
-        const count = skill_menu_source_filters.len;
-        const current = skillMenuSourceFilterIndex(self.source_filter);
-        var next = @as(i32, @intCast(current)) + delta;
-        if (next < 0) next = @as(i32, @intCast(count)) - 1;
-        if (next >= @as(i32, @intCast(count))) next = 0;
-        self.source_filter = skill_menu_source_filters[@intCast(next)];
-        self.selected_index = 0;
-        self.window_start = 0;
-        return true;
+        const count: i32 = @intCast(skill_menu_source_filters.len);
+        const step: i32 = if (delta < 0) -1 else 1;
+        var next: i32 = @intCast(skillMenuSourceFilterIndex(self.source_filter));
+        var tries: i32 = 1;
+        while (tries < count) : (tries += 1) {
+            next = @mod(next + step, count);
+            const candidate = skill_menu_source_filters[@intCast(next)];
+            if (!skillMenuSourceFilterAvailable(items, candidate)) continue;
+            self.source_filter = candidate;
+            self.selected_index = 0;
+            self.window_start = 0;
+            return true;
+        }
+        return false;
     }
 
     pub fn clamp(self: *SkillMenu, items: []const Skill) void {
@@ -2338,6 +2377,24 @@ fn optionalStringEqual(left: ?[]const u8, right: ?[]const u8) bool {
     return std.mem.eql(u8, left.?, right.?);
 }
 
+/// Whether the skills menu offers `filter`: `All` always, any other source
+/// only when it has at least one skill.
+fn skillMenuSourceFilterAvailable(items: []const Skill, filter: SkillMenuSourceFilter) bool {
+    if (filter == .all) return true;
+    for (items) |skill| {
+        if (skillMenuFilterForSource(skill.source) == filter) return true;
+    }
+    return false;
+}
+
+/// Whether Tab can move the skills menu to another source.
+pub fn skillMenuHasOtherSource(items: []const Skill, current: SkillMenuSourceFilter) bool {
+    for (skill_menu_source_filters) |filter| {
+        if (filter != current and skillMenuSourceFilterAvailable(items, filter)) return true;
+    }
+    return false;
+}
+
 fn skillMenuSourceFilterIndex(filter: SkillMenuSourceFilter) usize {
     for (skill_menu_source_filters, 0..) |candidate, index| {
         if (candidate == filter) return index;
@@ -2833,6 +2890,22 @@ pub const Runtime = struct {
         self.menu.close();
     }
 
+    /// Makes a `$` mention's menu follow the mention in `text`, the
+    /// composer after an edit: the menu takes the name there now as its
+    /// query, or closes when no `$` starts the mention any more. A menu
+    /// that `/skills` opened is left alone.
+    pub fn syncMentionMenu(self: *Runtime, alloc: Allocator, text: []const u8) void {
+        if (!self.menu.active or !self.menu.origin.isMention()) return;
+        const target = self.menu.target orelse return;
+        if (target.start >= text.len or text[target.start] != '$') {
+            self.closeMenu();
+            return;
+        }
+        const end = skillTokenEnd(text, target.start + 1);
+        self.menu.target = .{ .start = target.start, .end = end };
+        self.setMenuQuery(alloc, text[target.start + 1 .. end]);
+    }
+
     pub fn moveMenuSelection(self: *Runtime, delta: i32) bool {
         return self.menu.moveVisibleRowsCount(
             self.menuItemCount(),
@@ -2846,7 +2919,7 @@ pub const Runtime = struct {
     }
 
     pub fn moveMenuSourceFilter(self: *Runtime, delta: i32) bool {
-        if (!self.menu.advanceSourceFilter(delta)) return false;
+        if (!self.menu.advanceSourceFilter(self.items, delta)) return false;
         self.rebuildPreparedMenuIndex();
         self.menu.clampCount(self.menuItemCount());
         return true;
@@ -3725,6 +3798,17 @@ test "a menu description ends at a whole word and marks the cut, as the catalog'
     try std.testing.expect(std.mem.find(u8, catalog.text, cut.text) != null);
 }
 
+test "the catalog's cut ends a word at a line break as at a space" {
+    // The last whole word before the cut ends at a line break.
+    const before_break = catalogDescriptionCut("alpha beta\ngamma delta epsilon", 18);
+    try std.testing.expect(before_break.shortened);
+    try std.testing.expectEqual(@as(usize, 10), before_break.end);
+    // The cut falls right on a line break, so the word before it is whole.
+    const on_break = catalogDescriptionCut("alpha beta gamma\ndelta", 19);
+    try std.testing.expect(on_break.shortened);
+    try std.testing.expectEqual(@as(usize, 16), on_break.end);
+}
+
 /// Ends a description the catalog shortened, as `writeBoundedSkillName` ends
 /// a shortened name.
 const description_cut_marker = "...";
@@ -3746,12 +3830,13 @@ fn catalogDescriptionCut(text: []const u8, max_characters: usize) DescriptionCut
     if (whole == text.len) return .{ .end = whole, .shortened = false };
     const room = skillDescriptionPrefix(text, max_characters - description_cut_marker.len);
     var end = room;
-    if (text[room] != ' ') {
-        if (std.mem.findScalarLast(u8, text[0..room], ' ')) |space| {
+    // A line break in a block description ends a word as a space does.
+    if (!std.ascii.isWhitespace(text[room])) {
+        if (std.mem.findLastAny(u8, text[0..room], &std.ascii.whitespace)) |space| {
             if (space >= room / 2) end = space;
         }
     }
-    return .{ .end = std.mem.trimEnd(u8, text[0..end], " ,;:").len, .shortened = true };
+    return .{ .end = std.mem.trimEnd(u8, text[0..end], ",;:" ++ std.ascii.whitespace).len, .shortened = true };
 }
 
 fn skillDescriptionPrefix(text: []const u8, max_characters: usize) usize {
@@ -4351,6 +4436,48 @@ test "skill menu empty query and source filters preserve source grouping" {
     try std.testing.expectEqual(@as(usize, 1), skillMenuFilterQueryCount(&skills, .agents, "zig"));
 }
 
+test "a skill menu move starts from the rows a short terminal draws" {
+    var menu: SkillMenu = .{ .active = true };
+    // Opened on the fifth of ten skills with six rows, the window starts at
+    // 0; three rows draw it from the third. Up stays inside the drawn rows.
+    menu.selected_index = 4;
+    try std.testing.expect(menu.moveVisibleRowsCount(10, -1, 3));
+    try std.testing.expectEqual(@as(usize, 3), menu.selected_index);
+    try std.testing.expectEqual(@as(usize, 2), menu.window_start);
+}
+
+test "skill menu source tabs skip empty sources and stay put when none other has skills" {
+    const skills = [_]Skill{
+        staticSkill("managed", "managed skill", .global_fx),
+        staticSkill("compat", "compatibility skill", .global_agents),
+    };
+    var menu: SkillMenu = .{};
+    menu.open(&skills);
+    var seen: [skill_menu_source_filters.len]SkillMenuSourceFilter = undefined;
+    for (&seen) |*filter| {
+        try std.testing.expect(menu.moveSourceFilter(&skills, 1));
+        filter.* = menu.source_filter;
+        try std.testing.expect(skillMenuSourceFilterAvailable(&skills, filter.*));
+    }
+    try std.testing.expectEqual(SkillMenuSourceFilter.fx, seen[0]);
+    try std.testing.expectEqual(SkillMenuSourceFilter.agents, seen[1]);
+    try std.testing.expectEqual(SkillMenuSourceFilter.all, seen[2]);
+    try std.testing.expect(skillMenuHasOtherSource(&skills, .all));
+
+    const only_fx = [_]Skill{staticSkill("managed", "managed skill", .global_fx)};
+    menu.open(&only_fx);
+    try std.testing.expect(menu.moveSourceFilter(&only_fx, 1));
+    try std.testing.expectEqual(SkillMenuSourceFilter.fx, menu.source_filter);
+    try std.testing.expect(menu.moveSourceFilter(&only_fx, 1));
+    try std.testing.expectEqual(SkillMenuSourceFilter.all, menu.source_filter);
+
+    const none = [_]Skill{};
+    menu.open(&none);
+    try std.testing.expect(!menu.moveSourceFilter(&none, 1));
+    try std.testing.expectEqual(SkillMenuSourceFilter.all, menu.source_filter);
+    try std.testing.expect(!skillMenuHasOtherSource(&none, .all));
+}
+
 test "skill menu opens focuses moves and clamps loaded items" {
     const skills = [_]Skill{
         staticSkill("managed", "managed skill", .global_fx),
@@ -4381,9 +4508,10 @@ test "skill menu opens focuses moves and clamps loaded items" {
     try std.testing.expectEqual(@as(usize, 0), runtime.menu.selected_index);
     try std.testing.expectEqualStrings("workspace", runtime.selectedMenuSkill().?.name);
 
+    // Tab skips the sources with no skills, Claude and Codex here.
     try std.testing.expect(runtime.moveMenuSourceFilter(1));
-    try std.testing.expectEqual(SkillMenuSourceFilter.claude, runtime.menu.source_filter);
-    try std.testing.expect(runtime.selectedMenuSkill() == null);
+    try std.testing.expectEqual(SkillMenuSourceFilter.agents, runtime.menu.source_filter);
+    try std.testing.expectEqualStrings("compat", runtime.selectedMenuSkill().?.name);
     try std.testing.expect(runtime.moveMenuSourceFilter(-1));
     try std.testing.expectEqual(SkillMenuSourceFilter.workspace, runtime.menu.source_filter);
     try std.testing.expectEqualStrings("workspace", runtime.selectedMenuSkill().?.name);
@@ -4534,6 +4662,61 @@ fn waitForAdoptedRefreshForTest(
     }
 }
 
+test "FXC-2612: a FIFO skill resource fails at once, and regular resources still open" {
+    if (comptime @import("builtin").target.os.tag == .windows or @import("builtin").target.os.tag == .wasi) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeTempFile(&tmp, "skill/SKILL.md", "---\nname: skill\ndescription: fifo\n---\n\nbody\n");
+    try writeTempFile(&tmp, "skill/plain.md", "plain\n");
+    try writeTempFile(&tmp, "skill/sub/notes.md", "notes\n");
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "skill");
+    defer alloc.free(root);
+    const fifo_resources = [_][]const u8{ "pipe.md", "sub/pipe.md" };
+    for (fifo_resources) |resource| {
+        const fifo = try std.Io.Dir.path.joinZ(alloc, &.{ root, resource });
+        defer alloc.free(fifo);
+        try testing_fifo.makeFifo(fifo.ptr);
+    }
+
+    var candidate = switch (try openValidatedSkillCandidate(alloc, .{
+        .name = "skill",
+        .description = "fifo",
+        .path = root,
+        .source = .workspace_shared,
+    })) {
+        .current => |current| current,
+        .missing, .name_mismatch, .skipped => return error.TestExpectedCurrentSkill,
+    };
+    defer candidate.deinit();
+
+    for (fifo_resources) |resource| {
+        const fifo = try std.Io.Dir.path.joinZ(alloc, &.{ root, resource });
+        defer alloc.free(fifo);
+        var guard: testing_fifo.WriterGuard = .{};
+        try guard.start(fifo.ptr);
+        defer guard.finish();
+
+        const opened = candidate.openResource(resource);
+        if (guard.fired.load(.seq_cst)) return error.FifoOpenBlocked;
+        if (opened) |file| {
+            var opened_file = file;
+            opened_file.close(io_mod.getIo());
+            return error.TestUnexpectedResult;
+        } else |err| try std.testing.expectEqual(error.InvalidSkillResource, err);
+    }
+
+    try tmp.dir.createDirPath(io_mod.getIo(), "skill/folder");
+    try std.testing.expectError(error.IsDir, candidate.openResource("folder"));
+    try createTempSymlinkOrSkip(&tmp, "plain.md", "skill/link.md");
+    try std.testing.expectError(error.SymLinkLoop, candidate.openResource("link.md"));
+
+    var plain = try candidate.openResource("plain.md");
+    plain.close(io_mod.getIo());
+    var notes = try candidate.openResource("sub/notes.md");
+    notes.close(io_mod.getIo());
+}
+
 fn writeTempFile(tmp: *std.testing.TmpDir, sub_path: []const u8, content: []const u8) !void {
     if (std.Io.Dir.path.dirname(sub_path)) |parent| {
         try tmp.dir.createDirPath(io_mod.getIo(), parent);
@@ -4573,12 +4756,10 @@ fn tmpDirOutsideRepositoryOrSkip(alloc: Allocator) !std.testing.TmpDir {
     var random_bytes: [12]u8 = undefined;
     io_mod.getIo().random(&random_bytes);
     var sub_path: @FieldType(std.testing.TmpDir, "sub_path") = undefined;
-    _ = std.base64.url_safe.Encoder.encode(&sub_path, &random_bytes);
+    _ = std.base64.Base64Encoder.init(std.base64.url_safe_alphabet_chars, '=').encode(&sub_path, &random_bytes);
     const dir = try parent_dir.createDirPathOpen(io_mod.getIo(), &sub_path, .{});
     return .{ .dir = dir, .parent_dir = parent_dir, .sub_path = sub_path };
 }
-
-extern "c" fn mkfifo(path: [*:0]const u8, mode: std.c.mode_t) c_int;
 
 fn createTempFifoOrSkip(alloc: Allocator, tmp: *std.testing.TmpDir, sub_path: []const u8) !void {
     if (comptime @import("builtin").target.os.tag == .windows or @import("builtin").target.os.tag == .wasi) {
@@ -4593,7 +4774,7 @@ fn createTempFifoOrSkip(alloc: Allocator, tmp: *std.testing.TmpDir, sub_path: []
     defer alloc.free(path);
     var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const path_z = try std.mem.printSentinel(&path_buf, "{s}", .{path}, 0);
-    if (mkfifo(path_z, 0o600) != 0) return error.SkipZigTest;
+    testing_fifo.makeFifo(path_z) catch return error.SkipZigTest;
 }
 
 fn openFileDescriptorCount() !usize {
@@ -5102,6 +5283,21 @@ test "catalog descriptions end at a whole word and mark the cut" {
     const accented_cut = catalogDescriptionCut(accented, limit);
     try std.testing.expect(std.unicode.utf8ValidateSlice(accented[0..accented_cut.end]));
     try std.testing.expect(std.mem.endsWith(u8, accented[0..accented_cut.end], "café"));
+}
+
+test "catalog descriptions drop a line break and the punctuation before it at a cut" {
+    const limit = context_limits.catalog_skill_description_characters;
+    const room = limit - description_cut_marker.len;
+    // A block description keeps its line breaks. Each cut below lands right
+    // after the break, so the break and the punctuation before it go too.
+    const after_newline = text_utils.repeat("n", room - 1) ++ "\n" ++ text_utils.repeat("m", 300);
+    try std.testing.expectEqual(DescriptionCut{ .end = room - 1, .shortened = true }, catalogDescriptionCut(after_newline, limit));
+    const after_comma = text_utils.repeat("c", room - 2) ++ ",\n" ++ text_utils.repeat("m", 300);
+    try std.testing.expectEqual(DescriptionCut{ .end = room - 2, .shortened = true }, catalogDescriptionCut(after_comma, limit));
+    const after_semicolon = text_utils.repeat("s", room - 2) ++ ";\n" ++ text_utils.repeat("m", 300);
+    try std.testing.expectEqual(DescriptionCut{ .end = room - 2, .shortened = true }, catalogDescriptionCut(after_semicolon, limit));
+    const after_colon = text_utils.repeat("o", room - 2) ++ ":\n" ++ text_utils.repeat("m", 300);
+    try std.testing.expectEqual(DescriptionCut{ .end = room - 2, .shortened = true }, catalogDescriptionCut(after_colon, limit));
 }
 
 test "skill catalog marks a description it shortened" {

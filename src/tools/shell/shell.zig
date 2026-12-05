@@ -11,9 +11,9 @@ const managed_execution = @import("../../core/execution/managed_execution.zig");
 const managed_contract = @import("../../core/execution/managed_execution_contract.zig");
 const quiet_notice = @import("../../core/execution/quiet_notice.zig");
 const mcp_call_bridge = @import("../../core/mcp_host/mcp_call_bridge.zig");
-const mcp_call_capability = @import("../../core/tooling/mcp_call_capability.zig");
 const io_mod = @import("../../core/shared/io.zig");
 const testing_threads = @import("../../core/shared/testing_threads.zig");
+const testing_pid = @import("../../core/shared/testing_pid.zig");
 const self_exe = @import("../../core/shared/self_exe.zig");
 const mem_utils = @import("../../core/shared/mem_utils.zig");
 const pathing = @import("../../core/workspace/pathing.zig");
@@ -33,6 +33,7 @@ const tool_mcp_runtime = @import("../../core/tooling/tool_mcp_runtime.zig");
 const tool_result_limits = @import("../../core/tooling/tool_result_limits.zig");
 const tool_result_errors = @import("../../core/tooling/tool_result_errors.zig");
 const text_utils = @import("../../core/shared/text_utils.zig");
+const model_context_encoding = @import("../../core/shared/model_context_encoding.zig");
 const result_commit = @import("../../core/tooling/result_commit.zig");
 const result_store = @import("../../core/session/result_store.zig");
 const session_child_store = @import("../../core/session/session_child_store.zig");
@@ -883,19 +884,25 @@ fn callRun(
     const placed_ctx = approved_run.ctx;
     // A run never places away from this machine on WASM (A4), so it has no reason line there.
     const reason_line = if (comptime host_target.is_wasm) null else try sandbox_runner.reasonLine(request_arena, approved_run.reason, @tagName(placed_ctx.placement));
+    const timeout_ms = if (input.timeout_ms) |value|
+        std.math.cast(usize, value) orelse return unavailable(ctx)
+    else
+        ctx.command_timeout_ms;
     var execution_id_buffer: [64]u8 = undefined;
     const execution_id = runtime.generatedId(&execution_id_buffer) catch |err|
         return runtimeFailure(ctx, err);
-    // While this call runs, its command can reach the session's MCP tools
-    // with `fx mcp call`, as this agent (`mcp_call_bridge.zig`).
+    // While its command runs, it can reach the session's MCP tools with
+    // `fx mcp call`, as this agent at the moment of each call
+    // (`mcp_call_bridge.zig`), whether or not a shell call follows it. While
+    // this call or a later `interact` follows it, their rows show here.
     const bridge_registration: ?*mcp_call_bridge.Registration = if (comptime mcp_call_bridge.supported) registration: {
-        const capability = ctx.mcp_call_capability orelse break :registration null;
-        break :registration mcp_call_bridge.register(capability) catch |err| {
+        const agent = ctx.mcp_call_agent orelse break :registration null;
+        break :registration mcp_call_bridge.register(agent, ctx.mcp_call_row, ctx.mcp_call_root_user_intent_context) catch |err| {
             debug_trace.logf("mcp-call", "shell call not registered with the bridge err={s}", .{@errorName(err)});
             break :registration null;
         };
     } else null;
-    defer if (comptime mcp_call_bridge.supported) if (bridge_registration) |registration| mcp_call_bridge.unregister(registration);
+    defer if (comptime mcp_call_bridge.supported) if (bridge_registration) |registration| mcp_call_bridge.unfollow(registration);
     var prepared = runtime.startCaptured(ctx.allocator, .{
         .execution_id = execution_id,
         .command = command,
@@ -903,13 +910,11 @@ fn callRun(
         .environment = environment,
         .authority = authority,
         .sandbox = placed_ctx.sandbox,
+        .identity = ctx.program_identity,
         .extra_environment = if (bridge_registration) |registration| registration.environment() else &.{},
-        .yield_hold = if (bridge_registration) |registration| &registration.hold else null,
+        .end_notice = if (comptime mcp_call_bridge.supported) (if (bridge_registration) |registration| bridgeEndNotice(registration) else null) else null,
         .max_output_bytes = ctx.max_command_output_bytes,
-        .timeout_ms = if (input.timeout_ms) |value|
-            std.math.cast(usize, value) orelse return unavailable(ctx)
-        else
-            ctx.command_timeout_ms,
+        .timeout_ms = timeout_ms,
         .command_artifact_dir = ctx.command_artifact_dir,
         .replay_capability = ctx.session_child_capability,
         .output_chunk_lifecycle_id = ctx.output_chunk_lifecycle_id,
@@ -935,13 +940,8 @@ fn callRun(
     else
         null;
     const result = try finishPrepared(withoutSteeringYield(ctx, input.yield_time_ms), runtime, &prepared, .run);
-    const noticed = attachSnapshotNotice(ctx.allocator, result, reason_line, host_line) catch |err| {
+    return attachSnapshotNotice(ctx.allocator, result, reason_line, host_line) catch |err| {
         result.deinit(ctx.allocator);
-        return err;
-    };
-    if (!mcpCallNoticeDue(prepared.snapshot.state, commandCalledBridge(bridge_registration))) return noticed;
-    return attachResultField(ctx.allocator, noticed, "mcp_call_notice", mcp_call_notice) catch |err| {
-        noticed.deinit(ctx.allocator);
         return err;
     };
 }
@@ -1036,14 +1036,10 @@ fn joinedNotice(alloc: Allocator, lines: []const ?[]const u8) Allocator.Error!?[
     return try out.toOwnedSlice();
 }
 
-fn commandCalledBridge(registration: ?*mcp_call_bridge.Registration) bool {
-    if (comptime !mcp_call_bridge.supported) return false;
-    const live = registration orelse return false;
-    return mcp_call_bridge.commandCalled(live);
-}
-
-fn mcpCallNoticeDue(state: managed_execution.SnapshotState, command_called: bool) bool {
-    return state == .running and command_called;
+/// Tells the bridge when a command that can use `fx mcp call` ends, so its
+/// token ends with it rather than with the shell call that started it.
+fn bridgeEndNotice(registration: *const mcp_call_bridge.Registration) managed_execution.EndNotice {
+    return .{ .id = mcp_call_bridge.commandId(registration), .notify = mcp_call_bridge.commandEnded };
 }
 
 /// Returns a copy of the JSON object `body` with the string field `name`,
@@ -1060,16 +1056,13 @@ fn withJsonStringField(
     errdefer out.deinit();
     out.writer.writeAll(body[0 .. body.len - 1]) catch return error.OutOfMemory;
     out.writer.writeAll(",\"" ++ name ++ "\":") catch return error.OutOfMemory;
-    std.json.Stringify.value(value, .{}, &out.writer) catch return error.OutOfMemory;
+    text_utils.writeJsonCompact(value, &out.writer) catch return error.OutOfMemory;
     out.writer.writeByte('}') catch return error.OutOfMemory;
     return try out.toOwnedSlice();
 }
 
 const steering_notice = "New steering arrived, so this call returned while the command keeps running. " ++
     "Read the steering first. The session stays yours: use interact with this session_id to follow it, or stop to end it.";
-
-const mcp_call_notice = "This command used fx mcp call, and this call returned while it still runs, so its later fx mcp call commands exit 3. If it still needs them, stop it. " ++
-    mcp_call_capability.short_checks_advice;
 
 fn steerYieldRequested(ctx: tool_dispatch.DispatchContext) bool {
     const flag = ctx.tool_yield_flag orelse return false;
@@ -1656,6 +1649,14 @@ fn callInteract(
         return callTtyInteract(ctx, input, yield_time_ms);
     }
     if (chars.len != 0) return runtimeFailure(ctx, error.InvalidBackend);
+    // While this call waits, the rows of the command's `fx mcp call` requests
+    // show in its group. They run whether or not it follows the command.
+    const follower: ?*mcp_call_bridge.Registration = if (comptime mcp_call_bridge.supported) follow: {
+        const agent = ctx.mcp_call_agent orelse break :follow null;
+        const id = runtime.endNoticeId(session_id) orelse break :follow null;
+        break :follow mcp_call_bridge.follow(id, agent.id, ctx.mcp_call_row);
+    } else null;
+    defer if (comptime mcp_call_bridge.supported) if (follower) |registration| mcp_call_bridge.unfollow(registration);
     var prepared = runtime.waitOrYield(
         ctx.allocator,
         session_id,
@@ -1742,9 +1743,12 @@ fn placementFailure(
     const sandbox = ctx.sandbox_policy orelse return unavailable(ctx);
     var arena_state = std.heap.ArenaAllocator.init(ctx.scratch_allocator);
     defer mem_utils.deinit_arena(arena_state);
-    const text = try tool_admission.placeErrorText(arena_state.allocator(), sandbox, err, refusal, false);
-    tool_admission.traceRefusal("placement", text);
-    return .{ .failure = try ctx.allocator.dupe(u8, text) };
+    const texts = try tool_admission.placeErrorText(arena_state.allocator(), sandbox, err, refusal, false);
+    tool_admission.traceRefusal("placement", texts.model);
+    if (texts.display) |plain| {
+        tool_dispatch.recordFailureDisplayOutput(ctx, try ctx.allocator.dupe(u8, plain));
+    }
+    return .{ .failure = try ctx.allocator.dupe(u8, texts.model) };
 }
 
 /// Where a shell run starts. `placed` is the only way to start one: a refusal
@@ -1790,7 +1794,7 @@ fn placeRunStart(
 
 const SetupIntentLoad = union(enum) {
     ok: sandbox_runner.SetupIntent,
-    refused: []const u8,
+    refused: model_context_encoding.ModelAndDisplay,
 };
 
 fn loadSetupIntent(
@@ -1830,10 +1834,7 @@ fn remoteSetupRefusal(
     if (!policy.needsVercelDestination(ctx.workspace_root, command, runner)) return null;
     const intent = switch (try loadSetupIntent(ctx.allocator, arena, policy.fx_home, ctx.workspace_root)) {
         .ok => |found| found,
-        .refused => |text| {
-            tool_admission.traceRefusal("remote_setup", text);
-            return text;
-        },
+        .refused => |texts| return try recordSetupRefusal(ctx, texts),
     };
     var no_cancel = std.atomic.Value(bool).init(false);
     const setup_call = sandbox_runner.remoteCall(
@@ -1847,13 +1848,25 @@ fn remoteSetupRefusal(
         ctx.cancel_flag orelse &no_cancel,
     );
     const refusal = switch (try policy.ensureRemote(setup_call)) {
-        .ready => null,
+        .ready => return null,
         .canceled => return error.Cancelled,
         .hung_up => return error.TerminalHungUp,
-        .refused => |text| text,
+        .refused => |texts| texts,
     };
-    if (refusal) |text| tool_admission.traceRefusal("remote_setup", text);
-    return refusal;
+    return try recordSetupRefusal(ctx, refusal);
+}
+
+/// Traces a remote setup refusal and records its display text for the person.
+/// Returns the model text, which the run's failure carries.
+fn recordSetupRefusal(
+    ctx: tool_dispatch.DispatchContext,
+    texts: model_context_encoding.ModelAndDisplay,
+) tool_dispatch.DispatchError![]const u8 {
+    tool_admission.traceRefusal("remote_setup", texts.model);
+    if (texts.display) |plain| {
+        tool_dispatch.recordFailureDisplayOutput(ctx, try ctx.allocator.dupe(u8, plain));
+    }
+    return texts.model;
 }
 
 /// Refuses a tty run that the sandbox rules place in a sandbox, and every run
@@ -1866,7 +1879,7 @@ fn sandboxRefusal(
     const sandbox = ctx.sandbox_policy orelse return null;
     var arena_state = std.heap.ArenaAllocator.init(ctx.scratch_allocator);
     defer mem_utils.deinit_arena(arena_state);
-    const text = (try tool_admission.shellRunRefusal(
+    const refusal = (try tool_admission.shellRunRefusalTexts(
         arena_state.allocator(),
         sandbox,
         ctx.workspace_root,
@@ -1874,8 +1887,11 @@ fn sandboxRefusal(
         .{ .tty = true },
         true,
     )) orelse return null;
-    tool_admission.traceRefusal("sandbox", text);
-    return .{ .failure = try ctx.allocator.dupe(u8, text) };
+    tool_admission.traceRefusal("sandbox", refusal.display orelse refusal.model);
+    if (refusal.display) |plain| {
+        tool_dispatch.recordFailureDisplayOutput(ctx, try ctx.allocator.dupe(u8, plain));
+    }
+    return .{ .failure = try ctx.allocator.dupe(u8, refusal.model) };
 }
 
 fn callTtyRun(
@@ -1957,6 +1973,7 @@ fn callTtyRun(
         .wait_ceiling_ms = @max(@as(u64, 1), input.yield_time_ms),
         .timeout_ms = input.timeout_ms,
         .persistence = persistence.view(),
+        .identity = ctx.program_identity,
         .retain_in_flight = true,
     } };
     var executed = executeTerminal(ctx, request) catch |err|
@@ -2395,7 +2412,7 @@ fn cloneTerminalFailure(
     if (result == .success) return runtimeFailure(ctx, error.InvalidTerminalResult);
     var out: std.Io.Writer.Allocating = .init(ctx.allocator);
     errdefer out.deinit();
-    std.json.Stringify.value(result, .{}, &out.writer) catch
+    text_utils.writeJsonCompact(result, &out.writer) catch
         return error.OutOfMemory;
     return .{ .failure = try out.toOwnedSlice() };
 }
@@ -3589,9 +3606,8 @@ test "a built-in remote run with no config is admitted, and a refused setup star
     const root = try io_mod.dirRealpathAlloc(arena, tmp.dir, ".");
 
     // Admission admits the run as a remote run, so it reaches the setup.
-    try std.testing.expectEqual(
-        @as(?[]const u8, null),
-        try tool_admission.shellRunRefusal(arena, policy, root, "zig build test", .{ .runner = .remote }, true),
+    try std.testing.expect(
+        (try tool_admission.shellRunRefusalTexts(arena, policy, root, "zig build test", .{ .runner = .remote }, true)) == null,
     );
     const command_ctx: command_admission.CommandContext = .{
         .command = "zig build test",
@@ -3606,6 +3622,113 @@ test "a built-in remote run with no config is admitted, and a refused setup star
         .placed => return error.TestUnexpectedPlacement,
         .refused => |result| try std.testing.expectEqualStrings(remote_e10_text, result.failure),
     }
+}
+
+test "FXC-2113: a shell placement refusal gives the plain provider reason as display text" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const policy = try loadRemoteSetupPolicy(std.testing.allocator, tmp.dir, remote_ready_config);
+    defer policy.destroy();
+    try primeRemoteLoginUser(policy);
+    policy.provider.state = .unavailable;
+    policy.provider.reason = "fx-test \"reason";
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try tmp.dir.createDirPath(io_mod.getIo(), "work");
+    const root = try io_mod.dirRealpathAlloc(arena, tmp.dir, "work");
+    const key = try sandbox_runner.repoKey(arena, "usr_1", root);
+    try sandbox_runner.writeConsentForTest(arena, policy.fx_home, key, "team_1", "prj_1", 1_800_000_000);
+    const command_ctx: command_admission.CommandContext = .{
+        .command = "zig build test",
+        .resolved_cwd = root,
+        .target_os = builtin.target.os.tag,
+        .placement = .remote,
+    };
+    var display: ?[]u8 = null;
+    const ctx: tool_dispatch.DispatchContext = .{
+        .allocator = arena,
+        .sandbox_policy = policy,
+        .workspace_root = root,
+        .mcp_input_responder = form_responder,
+        .remote_setup = .{ .allowed = true, .session_key = "session-a", .turn_id = 5 },
+        .display_output_sink = &display,
+    };
+    const start = try placeRunStart(ctx, arena, command_admission.AdmissionFingerprint.init(command_ctx), command_ctx, .remote);
+    switch (start) {
+        .placed => return error.TestUnexpectedPlacement,
+        .refused => |result| try std.testing.expect(std.mem.find(u8, result.failure, "the sandbox provider cannot be used: fx-test &quot;reason") != null),
+    }
+    const plain = display orelse return error.TestExpectedDisplay;
+    try std.testing.expectEqualStrings(tool_admission.refusal_prefix ++ "the sandbox provider cannot be used: fx-test \"reason", plain);
+}
+
+test "FXC-2621: a settings read refusal fills the display sink with the plain settings path" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home_name = "bad\x1b[31m\x07\n\"home";
+    try tmp.dir.createDirPath(io_mod.getIo(), home_name ++ "/sandbox");
+    try tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = home_name ++ "/sandbox/config.json", .data = remote_rule_config });
+    try tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = home_name ++ "/settings.json", .data = "not json" });
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const fx_home = try io_mod.dirRealpathAlloc(arena, tmp.dir, home_name);
+    const policy = try sandbox_runner.load(std.testing.allocator, fx_home, "/Users/example", "/usr/bin:/bin");
+    defer policy.destroy();
+    policy.remote_host.env = .{ .vercel_token = remote_test_token, .home = "/Users/example" };
+    try primeRemoteLoginUser(policy);
+    var display: ?[]u8 = null;
+    const ctx: tool_dispatch.DispatchContext = .{
+        .allocator = arena,
+        .sandbox_policy = policy,
+        .workspace_root = "/Users/example/work",
+        .mcp_input_responder = form_responder,
+        .remote_setup = .{ .allowed = true, .session_key = "session-a", .turn_id = 5 },
+        .display_output_sink = &display,
+    };
+    const text = (try remoteSetupRefusal(ctx, arena, "zig build test", .remote)) orelse return error.TestExpectedRefusal;
+    try std.testing.expect(std.mem.find(u8, text, "could not read settings ") != null);
+    try std.testing.expect(std.mem.find(u8, text, "bad\\x1b[31m\\x07\\x0a&quot;home/settings.json") != null);
+    try std.testing.expect(std.mem.findScalar(u8, text, 0x1b) == null);
+    const plain = display orelse return error.TestExpectedDisplay;
+    try std.testing.expect(std.mem.find(u8, plain, "could not read settings ") != null);
+    try std.testing.expect(std.mem.find(u8, plain, "bad\\x1b[31m\\x07\\x0a\"home/settings.json") != null);
+    try std.testing.expect(std.mem.findScalar(u8, plain, 0x1b) == null);
+    try std.testing.expect(std.mem.findScalar(u8, plain, 0x07) == null);
+    try std.testing.expect(std.mem.findScalar(u8, plain, '\n') == null);
+}
+
+test "FXC-2621: an ensureRemote refusal fills the display sink with the plain workspace folder" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const policy = try loadRemoteSetupPolicy(std.testing.allocator, tmp.dir, remote_rule_config);
+    defer policy.destroy();
+    try primeRemoteLoginUser(policy);
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try tmp.dir.createDirPath(io_mod.getIo(), "work");
+    const root = try io_mod.dirRealpathAlloc(arena, tmp.dir, "work");
+    const missing_root = try arena.print("{s}/bad\x1b[31m\x07\n\"ws", .{root});
+    var display: ?[]u8 = null;
+    const ctx: tool_dispatch.DispatchContext = .{
+        .allocator = arena,
+        .sandbox_policy = policy,
+        .workspace_root = missing_root,
+        .mcp_input_responder = form_responder,
+        .remote_setup = .{ .allowed = true, .session_key = "session-a", .turn_id = 5 },
+        .display_output_sink = &display,
+    };
+    const text = (try remoteSetupRefusal(ctx, arena, "zig build test", .remote)) orelse return error.TestExpectedRefusal;
+    try std.testing.expect(std.mem.find(u8, text, "the workspace folder ") != null);
+    try std.testing.expect(std.mem.find(u8, text, "bad\\x1b[31m\\x07\\x0a&quot;ws could not be resolved") != null);
+    try std.testing.expect(std.mem.findScalar(u8, text, 0x1b) == null);
+    const plain = display orelse return error.TestExpectedDisplay;
+    try std.testing.expect(std.mem.find(u8, plain, "bad\\x1b[31m\\x07\\x0a\"ws could not be resolved") != null);
+    try std.testing.expect(std.mem.findScalar(u8, plain, 0x1b) == null);
+    try std.testing.expect(std.mem.findScalar(u8, plain, 0x07) == null);
+    try std.testing.expect(std.mem.findScalar(u8, plain, '\n') == null);
 }
 
 test "a run whose provider failed to prepare is refused, and starts nothing" {
@@ -3968,7 +4091,7 @@ test "shell request correction suggests only unambiguous repairs without executi
         try std.testing.expectEqualStrings("invalid_shell_request", detail.get("code").?.string);
         try std.testing.expect(!detail.get("executed").?.bool);
         try std.testing.expect(detail.get("problems").?.array.items.len > 0);
-        try std.testing.expect((try tool_result_errors.inspectTerminalActionFieldCorrection(alloc, failure)) != null);
+        try std.testing.expect((try tool_result_errors.inspectTerminalActionFieldCorrection(failure)) != null);
         if (case.retry) |expected| {
             const json = try std.json.Stringify.valueAlloc(alloc, detail.get("retry_with").?, .{});
             defer alloc.free(json);
@@ -4353,36 +4476,6 @@ test "a command returned for steering tells the model it still runs" {
     try std.testing.expect(!steerYieldRequested(.{ .allocator = alloc, .tool_yield_flag = &flag }));
     flag.store(true, .seq_cst);
     try std.testing.expect(steerYieldRequested(.{ .allocator = alloc, .tool_yield_flag = &flag }));
-}
-
-test "a run result tells the model a running command's fx mcp calls stop" {
-    const alloc = std.testing.allocator;
-    const body = try alloc.dupe(u8, "{\"state\":\"running\",\"session_id\":\"shell-2\"}");
-    const updated = try attachResultField(alloc, .{ .success = body }, "mcp_call_notice", mcp_call_notice);
-    defer updated.deinit(alloc);
-    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, updated.success, .{});
-    defer parsed.deinit();
-    try std.testing.expectEqualStrings("shell-2", parsed.value.object.get("session_id").?.string);
-    try std.testing.expectEqualStrings(mcp_call_notice, parsed.value.object.get("mcp_call_notice").?.string);
-}
-
-test "only a running command that used fx mcp call gets the notice" {
-    const State = managed_execution.SnapshotState;
-    try std.testing.expect(mcpCallNoticeDue(.running, true));
-    try std.testing.expect(!mcpCallNoticeDue(.running, false));
-    var others: usize = 0;
-    for (std.enums.values(std.meta.Tag(State))) |tag| {
-        const state: State = switch (tag) {
-            .running => .running,
-            .completed => .{ .completed = .finished },
-            .stopped => .{ .stopped = null },
-            .lost => .lost,
-        };
-        if (tag == .running) continue;
-        others += 1;
-        try std.testing.expect(!mcpCallNoticeDue(state, true));
-    }
-    try std.testing.expect(others > 0);
 }
 
 test "shell interaction wait bounds empty observations without delaying writes" {
@@ -6421,7 +6514,7 @@ fn recordedShell(t: *TtySteeringCancelTest, session_id: []const u8) !RecordedShe
     const pid_text = (record.get("pid") orelse return error.TestMissingPid).string;
     const lifecycle = (record.get("lifecycle") orelse return error.TestUnexpectedResult).string;
     return .{
-        .pid = try std.fmt.parseInt(std.posix.pid_t, pid_text, 10),
+        .pid = try testing_pid.parse(pid_text),
         .closed = std.mem.eql(u8, lifecycle, "closed"),
     };
 }
@@ -6613,6 +6706,9 @@ test "a turn cancel stops a steered tty command while the terminal client is ful
         t.release(fillers[0..filled], 0);
         return error.SkipZigTest;
     };
+    // The release task borrows `t` and its fillers: a test that fails before
+    // the await leaves nothing running against them.
+    errdefer _ = releaser.await(io) catch {};
     try stopSteeringDetached(t.context(), 5);
     // The stops run in the background; a close's shutdown awaits them.
     t.runtime.shutdown();
@@ -7005,4 +7101,65 @@ test "process exit during a busy-client retry of the unpublished tty close ends 
     defer t.alloc.free(trace);
     _ = try traceLineWith(trace, "unpublished TTY cleanup refused session_id=", " reason=terminal_busy");
     _ = try traceLineWith(trace, "unpublished TTY cleanup gave up session_id=", " reason=runtime_stopping dropped=unpublished_tty_close");
+}
+
+test "captured shell run exports the chat and the agent of its call, not the session that owns its terminals" {
+    if (comptime builtin.target.os.tag == .wasi or builtin.target.os.tag == .windows) return;
+    const alloc = std.testing.allocator;
+    var runtime = managed_execution.Runtime.init(alloc);
+    defer runtime.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(cwd);
+
+    const command = "printf 'ids=%s/%s' \"${FX_SESSION_ID-unset}\" \"${FX_AGENT-unset}\"";
+    const env = try commandEnvironment(alloc, .{ .allocator = alloc }, .clean);
+    defer switch (env) {
+        .clean => |path| alloc.free(path),
+        .user => |path| alloc.free(path),
+        .legacy, .workspace_clean => {},
+    };
+    const authority = command_admission.CommandExecutionAuthority{ .shell_allowed = .{
+        .fingerprint = .init(.{
+            .command = command,
+            .resolved_cwd = cwd,
+            .target_os = builtin.target.os.tag,
+            .environment = env,
+        }),
+        .source = .yolo,
+    } };
+
+    var with_session = try callRun(.{
+        .allocator = alloc,
+        .scratch_allocator = alloc,
+        .workspace_root = cwd,
+        .managed_executions = &runtime,
+        .execution_authority = .{ .run_command = authority },
+        .terminal_owner_session_id = "subagent-session-42",
+        .program_identity = .{ .session_id = "chat-42", .agent = "reviewer/helper" },
+        .max_command_output_bytes = 4096,
+    }, .{
+        .action = .run,
+        .command = command,
+        .profile = .clean,
+    }, null);
+    defer with_session.deinit(alloc);
+    try std.testing.expect(std.mem.find(u8, with_session.success, "ids=chat-42/reviewer/helper") != null);
+
+    var without_session = try callRun(.{
+        .allocator = alloc,
+        .scratch_allocator = alloc,
+        .workspace_root = cwd,
+        .managed_executions = &runtime,
+        .execution_authority = .{ .run_command = authority },
+        .terminal_owner_session_id = "subagent-session-42",
+        .max_command_output_bytes = 4096,
+    }, .{
+        .action = .run,
+        .command = command,
+        .profile = .clean,
+    }, null);
+    defer without_session.deinit(alloc);
+    try std.testing.expect(std.mem.find(u8, without_session.success, "ids=unset/unset") != null);
 }

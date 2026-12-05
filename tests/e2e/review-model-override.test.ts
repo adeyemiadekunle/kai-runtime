@@ -227,6 +227,7 @@ describe("review model override", () => {
             FX_REVIEW_MODEL: JEV_MODEL_ID,
             TYPESAFE_API_KEY: "e2e-typesafe-key",
             TYPESAFE_BASE_URL: jev.url,
+            FX_TEST_REVIEW_RETRY_BUDGET_MS: "1500",
           }),
           timeoutMs: TIMEOUT,
         },
@@ -234,7 +235,8 @@ describe("review model override", () => {
       expect(result.stderr).not.toContain("panic");
       expect(result.code, `stdout: ${result.stdout}\nstderr: ${result.stderr}`).toBe(0);
       expect(result.stdout).not.toContain(EXECUTED_MARKER);
-      expect(jev.requests()).toBeGreaterThan(0);
+      // A cut-off answer is sent again until the retry budget ends.
+      expect(jev.requests()).toBeGreaterThan(1);
     },
     TIMEOUT,
   );
@@ -321,7 +323,7 @@ describe("review model override", () => {
   test(
     "review_model set to another gateway chat model keeps the gateway path with that model id",
     async () => {
-      const root = createIsolatedRoot({ review_model: "openai/gpt-5-alt" });
+      const root = createIsolatedRoot({ review_model: "openai/test-review-model" });
       const jev = startJevStub("clear");
       const gateway = startFakeGateway([
         fakeShellRun("cmd_1", `printf '%s' "${EXECUTED_MARKER}"`),
@@ -345,7 +347,7 @@ describe("review model override", () => {
       expect(gateway.classifierRequests).toHaveLength(1);
       expect(
         gateway.classifierRequests[0].headers.get("ai-language-model-id"),
-      ).toBe("openai/gpt-5-alt");
+      ).toBe("openai/test-review-model");
       expect(jev.requests).toHaveLength(0);
     },
     TIMEOUT,
@@ -446,13 +448,15 @@ describe("review model override", () => {
             FX_REVIEW_MODEL: JEV_MODEL_ID,
             TYPESAFE_API_KEY: undefined,
             TYPESAFE_BASE_URL: undefined,
+            FX_TEST_REVIEW_RETRY_BUDGET_MS: "1500",
           }),
           timeoutMs: TIMEOUT,
         },
       );
       expect(result.code).toBe(0);
       expect(result.stdout).not.toContain(EXECUTED_MARKER);
-      expect(gateway.evaluationRequests.length).toBeGreaterThan(0);
+      // A 500 is sent again until the retry budget ends.
+      expect(gateway.evaluationRequests.length).toBeGreaterThan(1);
       expect(gateway.classifierRequests).toHaveLength(0);
     },
     TIMEOUT,

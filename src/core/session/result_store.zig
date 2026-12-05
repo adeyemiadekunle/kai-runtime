@@ -1,4 +1,5 @@
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const image_data = @import("../images/image_data.zig");
 const io_mod = @import("../shared/io.zig");
@@ -231,7 +232,7 @@ pub fn storeToolImages(alloc: Allocator, capability: *session_child_store.Sessio
     if (out.written().len > image_data.max_result_frame_bytes) return error.ResultTooLarge;
     const base = try handleFor(alloc, capability, call_id, tool_name, out.written());
     defer alloc.free(base);
-    const handle = try alloc.print("image-{s}", .{base});
+    const handle = try fmt_rt.allocPrint(alloc, "image-{s}", .{base});
     errdefer alloc.free(handle);
     try storeLargeResultAtHandleManaged(alloc, capability, handle, out.written());
     return handle;
@@ -369,6 +370,8 @@ pub fn loadDiffContentManaged(
     if (!diffContentHandleMatchesContentDigest(handle, digest)) {
         return error.DiffContentArtifactChanged;
     }
+    // A file's whole contents, which can be any bytes: `std.json` writes
+    // bytes that are not UTF-8 as an array of numbers, so this reads both.
     const Wire = struct {
         previous_content: ?[]const u8 = null,
         after_content: ?[]const u8 = null,
@@ -418,7 +421,8 @@ fn storeLargeResultAtHandleManaged(
 const preview_end = "\n</tool_result_preview>\n<tool_result_handle>";
 
 pub fn formatStoredResultOutput(alloc: Allocator, handle: []const u8, preview: []const u8, stored_bytes: usize) ![]u8 {
-    return alloc.print(
+    return fmt_rt.allocPrint(
+        alloc,
         "<tool_result_preview handle=\"{s}\" stored_bytes=\"{d}\">\n{s}" ++ preview_end ++ "{s}</tool_result_handle>\n" ++
             "Full result is stored outside session JSON. Use read_tool_result with this handle to inspect a byte range or literal query.",
         .{ handle, stored_bytes, preview, handle },
@@ -471,7 +475,8 @@ pub fn readByRangeManaged(
     const end = @min(text.len, start + requested);
     const safe_start = text_utils.utf8ForwardBoundary(text, start);
     const safe_end = text_utils.utf8BackwardBoundary(text, end);
-    return alloc.print(
+    return fmt_rt.allocPrint(
+        alloc,
         "<tool_result handle=\"{s}\" start_byte=\"{d}\" end_byte=\"{d}\" total_bytes=\"{d}\">\n{s}\n</tool_result>",
         .{ handle, safe_start + 1, safe_end, text.len, text[safe_start..safe_end] },
     );
@@ -555,8 +560,8 @@ pub fn searchByQueryManaged(
 
     var out: std.Io.Writer.Allocating = .init(alloc);
     errdefer out.deinit();
-    try out.writer.print("<tool_result_query handle=\"{s}\">\nquery: ", .{handle});
-    try std.json.Stringify.value(trimmed_query, .{}, &out.writer);
+    try fmt_rt.print(&out.writer, "<tool_result_query handle=\"{s}\">\nquery: ", .{handle});
+    try text_utils.writeJsonCompact(trimmed_query, &out.writer);
     try out.writer.writeAll("\n");
 
     var matches: usize = 0;
@@ -564,7 +569,7 @@ pub fn searchByQueryManaged(
     var line_iter = std.mem.splitScalar(u8, text, '\n');
     while (line_iter.next()) |line| : (line_number += 1) {
         if (std.mem.find(u8, line, trimmed_query) == null) continue;
-        try out.writer.print("{d}|{s}\n", .{ line_number, line });
+        try fmt_rt.print(&out.writer, "{d}|{s}\n", .{ line_number, line });
         matches += 1;
         if (matches >= 50 or out.written().len >= read_max_bytes) break;
     }
@@ -643,7 +648,8 @@ pub fn makeHandle(alloc: Allocator, tool_call_id: []const u8, tool_name: []const
     const call_hex = std.fmt.bytesToHex(call_digest[0..8].*, .lower);
     const safe_tool = try safeHandlePart(alloc, tool_name);
     defer alloc.free(safe_tool);
-    return alloc.print(
+    return fmt_rt.allocPrint(
+        alloc,
         "result-{s}-{s}-{s}.txt",
         .{ safe_tool, &call_hex, &content_hex },
     );
@@ -805,6 +811,7 @@ fn compactorStoreError(operation: []const u8, name: []const u8, err: anyerror) c
     return switch (err) {
         error.OutOfMemory => error.OutOfMemory,
         error.FileNotFound => error.FileNotFound,
+        error.SessionPersistenceUncertain => error.SessionPersistenceUncertain,
         else => {
             compactor.traceLog(true, "record store {s} failed name={s} err={s}", .{ operation, name, @errorName(err) });
             return error.StoreFailed;
@@ -926,9 +933,9 @@ test "a v2 session stores results and images as blobs named by their hash (D44)"
 
     // Image packs are blobs too, and their handle still routes as an image.
     const png = [_]u8{ 0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n', 0, 0, 0, 13, 'I', 'H', 'D', 'R', 0, 0, 0, 1, 0, 0, 0, 1, 8, 6, 0, 0, 0 };
-    const encoded = try alloc.alloc(u8, std.base64.standard.Encoder.calcSize(png.len));
+    const encoded = try alloc.alloc(u8, std.base64.Base64Encoder.init(std.base64.standard_alphabet_chars, '=').calcSize(png.len));
     defer alloc.free(encoded);
-    _ = std.base64.standard.Encoder.encode(encoded, &png);
+    _ = std.base64.Base64Encoder.init(std.base64.standard_alphabet_chars, '=').encode(encoded, &png);
     const images = [_]types.ToolImage{.{ .mime_type = @constCast("image/png"), .data = encoded }};
     const image_handle = try storeToolImages(alloc, &capability, "call/3", "screenshot", &images);
     defer alloc.free(image_handle);

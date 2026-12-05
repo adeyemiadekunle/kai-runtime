@@ -5,7 +5,6 @@ const permission_prompter = @import("../permissions/permission_prompter.zig");
 const shell_snapshot = @import("../terminal/shell_snapshot.zig");
 const runtime_deps = @import("../agent/runtime/deps.zig");
 const worker_runtime = @import("../agent/worker_runtime.zig");
-const agents = @import("../agents/agents.zig");
 const authority_mod = @import("authority.zig");
 const approval_registry_mod = @import("approval_registry.zig");
 const child_state = @import("child_state.zig");
@@ -17,9 +16,7 @@ const session = @import("../session/session.zig");
 const session_adapter = @import("../session/session_adapter.zig");
 const turn_capture = @import("../workspace/turn_capture.zig");
 const session_child_store = @import("../session/session_child_store.zig");
-const session_codec = @import("../session/session_codec.zig");
 const session_permission_state = @import("../permissions/session_permission_state.zig");
-const session_store = @import("../session/session_store.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const tool_dispatch = @import("../tooling/tool_dispatch.zig");
 const types = @import("../shared/types.zig");
@@ -162,6 +159,10 @@ pub const ServiceError = error{
     AdmissionFailed,
     ProviderFailed,
     Cancelled,
+    /// The child's worker refused the run's message before its turn began,
+    /// as it refuses another agent's message while fx waits to restart for
+    /// an upgrade. The work's report names this cause.
+    ReceiverRestarting,
 };
 
 pub const Services = struct {
@@ -324,6 +325,10 @@ pub const TurnContext = struct {
     /// Null where no slot owns the turn.
     begin_context: ?*anyopaque = null,
     begin_fn: ?*const fn (*anyopaque) bool = null,
+    /// Called by that host once the child's worker took the hosted turn, and
+    /// never for a start that failed: from then on the turn has begun.
+    /// Shares `begin_context`; null where no slot owns the turn.
+    taken_fn: ?*const fn (*anyopaque) void = null,
     /// Called once a child's approval request is registered, so its parent
     /// hears that the child waits on it. Null when nothing listens.
     approval_note_context: ?*anyopaque = null,
@@ -420,6 +425,12 @@ pub const TurnContext = struct {
     pub fn hostedTurnBegins(self: *TurnContext) bool {
         const begin = self.begin_fn orelse return true;
         return begin(self.begin_context orelse return true);
+    }
+
+    /// The child's worker took the hosted turn (`taken_fn`).
+    pub fn hostedTurnTaken(self: *TurnContext) void {
+        const taken = self.taken_fn orelse return;
+        taken(self.begin_context orelse return);
     }
 
     pub fn deinit(self: *TurnContext) void {

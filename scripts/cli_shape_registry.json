@@ -1,6 +1,10 @@
 {
   "_about": "Registry for scripts/check_cli_shape.py. env lists every FX_* environment variable fx reads, with its job and stability (Env vars in .fx/skills/fx-cli-shape/references/rules.md). external_env lists the non-fx variables fx reads by name. not_env lists FX_* string literals that are not environment variables. exceptions maps known shape violations to the reason and the finding that removes them; delete an entry when its finding lands. hand_parsed_flags and hand_parsed_files list the flag comparisons that stay hand-written, by flag and by file, with the reason.",
   "env": {
+    "FX_AGENT": {
+      "job": "integration",
+      "stability": "stable"
+    },
     "FX_AUTH_MODE": {
       "job": "internal",
       "stability": "internal"
@@ -117,6 +121,10 @@
       "job": "setting-override",
       "stability": "stable"
     },
+    "FX_SESSION_ID": {
+      "job": "integration",
+      "stability": "stable"
+    },
     "FX_SKILL_SYMLINK_AUTHORITIES": {
       "job": "setting-override",
       "stability": "internal"
@@ -178,6 +186,14 @@
       "stability": "internal"
     },
     "FX_TEST_CHATGPT_TOKEN_URL": {
+      "job": "test",
+      "stability": "internal"
+    },
+    "FX_TEST_CLOSER_FINISH_HELD": {
+      "job": "test",
+      "stability": "internal"
+    },
+    "FX_TEST_CLOSER_FINISH_RELEASE": {
       "job": "test",
       "stability": "internal"
     },
@@ -257,11 +273,23 @@
       "job": "test",
       "stability": "internal"
     },
+    "FX_TEST_HISTORY_SLICE_BYTES": {
+      "job": "test",
+      "stability": "internal"
+    },
     "FX_TEST_INPUT_LOOP_NETWORK_GUARD": {
       "job": "test",
       "stability": "internal"
     },
     "FX_TEST_INSTANCES": {
+      "job": "test",
+      "stability": "internal"
+    },
+    "FX_TEST_MCP_CALL_ROOM_WAIT_MS": {
+      "job": "test",
+      "stability": "internal"
+    },
+    "FX_TEST_MCP_CALL_TURN_WAIT_MS": {
       "job": "test",
       "stability": "internal"
     },
@@ -290,6 +318,10 @@
       "stability": "internal"
     },
     "FX_TEST_REPORT_DELIVERY_RELEASE": {
+      "job": "test",
+      "stability": "internal"
+    },
+    "FX_TEST_REVIEW_RETRY_BUDGET_MS": {
       "job": "test",
       "stability": "internal"
     },
@@ -525,7 +557,6 @@
     "FX_OAUTH_SESSION_V1": "Keychain service name for the fx OAuth session, not an env var",
     "FX_PARITY_LOG": "Set for the fake shell in a unit test; fx never reads it",
     "FX_PROJECT_DIR": "Set for each hook process; fx never reads it",
-    "FX_SESSION_ID": "Set for each hook process; fx never reads it",
     "FX_TEST_AI_GATEWAY_API_KEY": "Keychain service name used by keychain tests, not an env var"
   },
   "external_env": [
@@ -536,6 +567,9 @@
     "COLORTERM",
     "COLUMNS",
     "COMSPEC",
+    "ConEmuANSI",
+    "ConEmuPID",
+    "ConEmuTask",
     "DISPLAY",
     "GIT_CONFIG_GLOBAL",
     "GIT_CONFIG_NOSYSTEM",
@@ -543,7 +577,10 @@
     "HERDR_PANE_ID",
     "HERDR_SOCKET_PATH",
     "HOME",
+    "KITTY_WINDOW_ID",
     "LANG",
+    "LC_TERMINAL",
+    "LC_TERMINAL_VERSION",
     "NO_COLOR",
     "PATH",
     "REX_BIN_DIR",
@@ -554,8 +591,10 @@
     "SSH_TTY",
     "SSL_CERT_DIR",
     "SSL_CERT_FILE",
+    "STY",
     "TERM",
     "TERM_PROGRAM",
+    "TERM_PROGRAM_VERSION",
     "TMPDIR",
     "TMUX",
     "TMUX_PANE",
@@ -564,10 +603,14 @@
     "USER",
     "USERPROFILE",
     "VERCEL_TOKEN",
+    "VTE_VERSION",
     "WAYLAND_DISPLAY",
+    "WEZTERM_EXECUTABLE",
+    "WT_SESSION",
     "XDG_CONFIG_HOME",
     "XDG_DATA_HOME",
-    "ZDOTDIR"
+    "ZDOTDIR",
+    "ZELLIJ"
   ],
   "hand_parsed_flags": {
     "--help": "Detects a help request before any command parser runs.",
@@ -643,9 +686,7 @@
   "hand_parsed_files": {
     "src/builtins/skills.zig": "Reads a pasted npx skills add command line, another program's flags.",
     "src/core/flight_recorder/lab.zig": "Reads the flags of flight-recorder-lab, a test-only program for tests/tla/drivers/flight_recorder/ that is not part of fx.",
-    "src/core/shell_command/command_classification.zig": "Classifies shell commands the agent runs, another program's flags.",
     "src/core/shell_command/command_effect.zig": "Reads the flags of git and other commands the agent runs.",
-    "src/core/shell_command/command_lex.zig": "Reads the flags of timeout, env, and other wrapper commands the agent runs.",
     "src/core/terminal/shell_resolver.zig": "Checks the -i fx passes to the user's shell.",
     "src/core/tooling/command_policy.zig": "Reads the flags of git and other commands the agent runs, for permission decisions.",
     "src/ui/transcript/tool_group_projection.zig": "Reads git's -C and -c in commands the agent runs, to show them in short form."

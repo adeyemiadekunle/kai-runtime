@@ -1,4 +1,5 @@
 const std = @import("std");
+const text_utils = @import("../core/shared/text_utils.zig");
 const build_options = @import("build_options");
 const testing_allocator = @import("../core/shared/testing_allocator.zig");
 const managed_execution = @import("../core/execution/managed_execution.zig");
@@ -8,6 +9,7 @@ const config_runtime = @import("../core/config/config_runtime.zig");
 const io_mod = @import("../core/shared/io.zig");
 const host_target = @import("../core/hosts/target.zig");
 const hooks_host = @import("../core/hooks_host/hooks_host.zig");
+const closer = @import("../core/agent/runtime/closer.zig");
 const runtime_user_hooks = @import("../core/agent/runtime/user_hooks.zig");
 const runtime_lifecycle = @import("../core/agent/runtime/lifecycle.zig");
 const sandbox_policy = if (host_target.is_wasm) struct {} else @import("../core/runner/runner.zig");
@@ -18,14 +20,15 @@ const runtime_profile = @import("../core/hosts/runtime_profile.zig");
 /// records and notices compile out of all wasm builds under that shared rule.
 pub const has_v2_session_store = runtime_profile.host.durable_sessions;
 const jsonrpc = @import("jsonrpc.zig");
+const input_watch = @import("input_watch.zig");
 const acp_types = @import("types.zig");
 const sessions = @import("sessions.zig");
 const prompt_handler = @import("prompt.zig");
 const prompt_test_controls = @import("prompt_test_controls.zig");
-const app_lifecycle = @import("../core/app/app_lifecycle.zig");
-const app_runtime_setup = @import("../core/app/app_runtime_setup.zig");
-const app_agent_runtime = @import("../core/app/app_agent_runtime.zig");
+const startup_state = @import("../core/config/startup_state.zig");
+const skill_loading = @import("../core/skills/skill_loading.zig");
 const settings_catalog = @import("../core/config/settings_catalog.zig");
+const setting_change = @import("../core/config/setting_change.zig");
 const compactor = @import("../core/compactor/compactor.zig");
 const builtin_skills = @import("../builtins/skills.zig");
 const builtin_tools = @import("../builtins/tools.zig");
@@ -37,16 +40,17 @@ const model_provider = @import("../core/config/model_provider.zig");
 const debug_trace = @import("../core/shared/debug_trace.zig");
 const gateway_provider = @import("../core/gateway/gateway_provider.zig");
 const token_pass = @import("../core/gateway/token_pass.zig");
-const token_pass_check = @import("../core/app/token_pass_check.zig");
+const token_pass_check = @import("../core/gateway/token_pass_check.zig");
 const model_catalog = @import("../core/gateway/model_catalog.zig");
+const catalog_failure_text = @import("../core/gateway/catalog_failure_text.zig");
 const model_capabilities = @import("../core/config/model_capabilities.zig");
 const hooks = @import("../core/hooks/hooks.zig");
 const mcp_host = @import("../core/mcp_host/host.zig");
+const mcp_call_bridge = @import("../core/mcp_host/mcp_call_bridge.zig");
+pub const mcp_call_lease = @import("mcp_call_lease.zig");
 const mode_registry = @import("../core/modes/mode_registry.zig");
 const skill_runtime = @import("../core/skills/skill_runtime.zig");
 const session_codec = @import("../core/session/session_codec.zig");
-const session_log = @import("../core/session/session_log.zig");
-const session_store = @import("../core/session/session_store.zig");
 const session_adapter = @import("../core/session/session_adapter.zig");
 const turn_capture = @import("../core/workspace/turn_capture.zig");
 const session_runtime = @import("../core/session/session.zig");
@@ -224,6 +228,9 @@ pub const OutboundResponse = struct {
 const PendingOutbound = struct {
     kind: OutboundKind,
     response: ?OutboundResponse = null,
+    /// A permission request of a command's `fx mcp call`, which its turn's
+    /// end takes back (`cancelBridgePermissionRequests`).
+    from_bridge: bool = false,
 };
 
 const max_pending_outbound = 32;
@@ -346,6 +353,7 @@ const ActivePrompt = struct {
     /// Mid-turn mode changes apply to the next prompt, never the running one.
     mode: []const u8,
     permission_mode: types.PermissionMode,
+    accepts_steering: bool = true,
     v2_input_id: ?u64 = null,
     /// The usage of every turn the prompt ran, its own and each report turn
     /// after it. The response reports it. Written by the prompt's own thread.
@@ -356,12 +364,25 @@ const ActivePrompt = struct {
 
 const UserHooksSlot = if (host_target.is_wasm) void else ?hooks_host.Runtime;
 
+/// A startup note from config, such as a refused `FX_GATEWAY_BASE_URL`, owned by `ServerState` until a session shows it.
+pub const StartupNote = struct {
+    text: []u8,
+    warning: bool,
+};
+
 pub const ServerState = struct {
     configured_providers: @import("../core/config/configured_provider.zig").Registry = .{},
     alloc: Allocator,
     cfg: Config,
     writer: jsonrpc.Writer,
+    /// The client's input while `runWithTransport` reads it, and the request
+    /// it handles, so a wait on the reader's thread can watch the input
+    /// (`inputWatch`).
+    input_reader: ?*jsonrpc.Reader = null,
+    handled_request: ?*const jsonrpc.Message = null,
     initialized: bool = false,
+    /// The startup notes, owned here, until the first session shows them.
+    startup_notes: std.ArrayList(StartupNote) = .empty,
     /// Selects fx's terminal or embedded base prompt for this connection.
     terminal_ui: bool = true,
     client_fs_read: bool = false,
@@ -403,6 +424,14 @@ pub const ServerState = struct {
     process_ultrafast_override: ?bool = null,
     effort: types.ReasoningEffort = .auto,
     first_call_tool_choice: types.ToolChoice = .auto,
+    /// The profile's gateway provider routing, owned here. Each turn's
+    /// request and tool context read it on a gateway route
+    /// (`prompt.buildAgentConfig`, `AcpContext.toolContextWithSignIn`).
+    provider_order: [][]const u8 = &.{},
+    provider_strict: bool = false,
+    /// The profile's `review_model`, owned here; empty keeps the reviewer's
+    /// default.
+    review_model: []u8 = &.{},
     context_enabled: bool = true,
     /// `max_subagents` from the settings; 0 means no limit.
     max_subagents: usize = 0,
@@ -415,6 +444,9 @@ pub const ServerState = struct {
     sandbox_policy: if (host_target.is_wasm) void else ?*sandbox_policy.Policy = if (host_target.is_wasm) {} else null,
     active_session: ?ActiveSessionState = null,
     active_prompt: ?*ActivePrompt = null,
+    /// `fx acp`'s own process, which ends when its input ends. False inside
+    /// libfx, whose process is the host's.
+    owns_process: bool = false,
     subagent_authority_mutex: std.Io.Mutex = .init,
     skills: skill_runtime.Runtime = .{},
     context_snapshot: context_contract.GatheredContextSnapshot = .{},
@@ -454,6 +486,9 @@ pub const ServerState = struct {
     pending_outbound: std.AutoHashMapUnmanaged(u64, PendingOutbound) = .empty,
     legacy_url_mutex: std.Io.Mutex = .init,
     pending_legacy_urls: std.ArrayList(PendingLegacyUrl) = .empty,
+    /// The open session's agent for its commands' `fx mcp call`, and the
+    /// prompter its running prompt turn lends them.
+    mcp_call_lease: mcp_call_lease.TurnLease = .{},
 
     /// The hooks runtime this connection owns, or null (also on Wasm, which runs none).
     pub fn hooksRuntime(self: *ServerState) ?*runtime_lifecycle.UserHooksRuntime {
@@ -464,8 +499,15 @@ pub const ServerState = struct {
         }
     }
 
+    /// Frees the startup notes that no session has shown yet.
+    pub fn clearStartupNotes(self: *ServerState) void {
+        for (self.startup_notes.items) |note| self.alloc.free(note.text);
+        self.startup_notes.clearAndFree(self.alloc);
+    }
+
     pub fn deinit(self: *ServerState) void {
         self.ending = true;
+        self.clearStartupNotes();
         // Terminals end with this process. Ending them first also releases
         // an active prompt waiting on one.
         if (self.cfg.allowsNativeTools()) self.terminal_client.closeOwnedTerminals();
@@ -509,6 +551,8 @@ pub const ServerState = struct {
         if (self.account_id) |account_id| self.alloc.free(account_id);
         if (self.selected_model.len > 0) self.alloc.free(self.selected_model);
         if (self.configured_model.len > 0) self.alloc.free(self.configured_model);
+        freeProviderOrder(self.alloc, self.provider_order);
+        if (self.review_model.len > 0) self.alloc.free(self.review_model);
         self.permission_rules.deinit(self.alloc);
         if (!self.cfg.minimalKernel()) self.skills.deinit(self.alloc);
         self.context_snapshot.deinit(self.alloc);
@@ -534,6 +578,11 @@ pub const ServerState = struct {
         self.configured_providers.deinit(self.alloc);
     }
 };
+
+fn freeProviderOrder(alloc: Allocator, order: []const []const u8) void {
+    for (order) |slug| alloc.free(slug);
+    if (order.len > 0) alloc.free(order);
+}
 
 fn credentialMatchesProvider(
     source: ?types.CredentialSource,
@@ -1016,6 +1065,9 @@ fn loadSandboxPolicyOnce(state: *ServerState) void {
 }
 
 fn destroyActiveSession(state: *ServerState) void {
+    if (state.active_session == null) return;
+    // Before anything of the session goes: a command's call may still use it.
+    endMcpCallAgent(state);
     const active = if (state.active_session) |*session| session else return;
     // Every ACP session end comes here, including a session that a new one replaces. The user's
     // SessionEnd hooks see it while its id is still alive.
@@ -1242,8 +1294,9 @@ pub fn disableSubagentHost(state: *ServerState) void {
     }
 }
 
+/// `fx acp`: the server on stdin and stdout, in a process of its own.
 pub fn run(alloc: Allocator, cfg: Config) !void {
-    return runWithTransport(alloc, cfg, jsonrpc.Reader.init(), jsonrpc.Writer.init());
+    return serve(alloc, cfg, jsonrpc.Reader.init(), jsonrpc.Writer.init(), true);
 }
 
 pub fn runWithTransport(
@@ -1251,6 +1304,16 @@ pub fn runWithTransport(
     cfg: Config,
     reader_value: jsonrpc.Reader,
     writer_value: jsonrpc.Writer,
+) !void {
+    return serve(alloc, cfg, reader_value, writer_value, false);
+}
+
+fn serve(
+    alloc: Allocator,
+    cfg: Config,
+    reader_value: jsonrpc.Reader,
+    writer_value: jsonrpc.Writer,
+    owns_process: bool,
 ) !void {
     if (cfg.log_file) |path| {
         try debug_trace.configure(.{ .file_path = path });
@@ -1262,6 +1325,7 @@ pub fn runWithTransport(
         .alloc = alloc,
         .cfg = cfg,
         .writer = writer_value,
+        .owns_process = owns_process,
         .web_search_runtime = web_search_runtime.Runtime.init(.{
             .provider = cfg.provider_set.gateway.fx_search,
         }),
@@ -1285,6 +1349,10 @@ pub fn runWithTransport(
     }
 
     var reader = reader_value;
+    // Frees a buffer a read ahead grew when the input ends before its lines
+    // are taken.
+    defer reader.deinit();
+    state.input_reader = &reader;
     while (!state.terminate_connection) {
         reapActivePrompt(&state, false);
         const line_result = reader.readLine(alloc) catch break;
@@ -1330,13 +1398,18 @@ pub fn runWithTransport(
             continue;
         }
 
+        state.handled_request = &msg;
         dispatch(&state, alloc, &msg) catch |err| {
             const auth_notice = auth_runtime.preparationFailureNotice(err);
-            state.writer.writeError(alloc, msg.id, .{
+            state.writer.writeError(alloc, msg.id, if (err == error.Cancelled) .{
+                .code = ErrorCode.request_cancelled,
+                .message = "Request cancelled",
+            } else .{
                 .code = if (auth_notice != null) ErrorCode.invalid_request else ErrorCode.internal_error,
                 .message = auth_notice orelse @errorName(err),
             }) catch break;
         };
+        state.handled_request = null;
         if (state.terminate_connection) break;
     }
     endOfInput(&state);
@@ -1344,11 +1417,41 @@ pub fn runWithTransport(
 
 /// The reader's last step, once the client's input ends.
 fn endOfInput(state: *ServerState) void {
+    if (comptime !host_target.is_wasm) {
+        if (state.owns_process and promptRuns(state)) closeOnEndOfInput();
+    }
     // Close outbound admission before cancelling existing waiters so a prompt
     // entering `beginOutboundRequest` after the sweep cannot block forever
     // (`tests/tla/acp_eof/AcpEof.tla` NoWaitAfterEof).
     closeOutboundOnEof(state);
     handleCancel(state, false);
+}
+
+/// A prompt runs and the client has not cancelled it: a cancelled one ends
+/// cancelled, so nothing continues it (`tests/tla/acp_eof/AcpEof.tla`
+/// CancelledNeverLeftOpen).
+fn promptRuns(state: *ServerState) bool {
+    const active = state.active_prompt orelse return false;
+    if (active.reapable.load(.seq_cst)) return false;
+    const session = if (state.active_session) |*value| value else return true;
+    return !session.cancel_flag.load(.seq_cst);
+}
+
+/// The client's input ended while a prompt runs: `fx acp` closes as a closed
+/// window does. It saves the request in flight marked clean and ends at
+/// once, so the turn stays open and a prompt with `continueRecovery`
+/// continues it (`tests/tla/acp_eof/AcpEof.tla` EofLeavesRunningTurnOpen,
+/// `tests/tla/recovery/HeadlessClose.tla` CloseResumes). Cancelling, as Esc
+/// does, would end the turn for good.
+fn closeOnEndOfInput() noreturn {
+    // A close signal can come with the end of the input. Only one of the two
+    // closes and ends fx: when the signal came first, this waits, and the
+    // closer ends fx by it (`tests/tla/recovery/HeadlessClose.tla` OneEnd).
+    closer.claimClose(null);
+    const saved = closer.saveAndStop();
+    debug_trace.logf("acp", "event=closing cause=end_of_input records_saved={d} turn=left_open", .{saved});
+    hooks_host.killLiveGroups();
+    std.c._exit(0);
 }
 
 /// Answers a frame whose value nests past the stringify limit. A request gets
@@ -1438,6 +1541,10 @@ pub fn outboundClosedOrCancelled(state: *ServerState) bool {
 }
 
 pub fn beginOutboundRequest(state: *ServerState, kind: OutboundKind) !?u64 {
+    return beginOutboundRequestFrom(state, kind, false);
+}
+
+fn beginOutboundRequestFrom(state: *ServerState, kind: OutboundKind, from_bridge: bool) !?u64 {
     state.outbound_mutex.lockUncancelable(io_mod.getIo());
     defer state.outbound_mutex.unlock(io_mod.getIo());
     if (outboundRefusedLocked(state) or
@@ -1448,7 +1555,7 @@ pub fn beginOutboundRequest(state: *ServerState, kind: OutboundKind) !?u64 {
     }
     const id = state.next_outbound_request_id;
     state.next_outbound_request_id += 1;
-    try state.pending_outbound.put(state.alloc, id, .{ .kind = kind });
+    try state.pending_outbound.put(state.alloc, id, .{ .kind = kind, .from_bridge = from_bridge });
     return id;
 }
 
@@ -1755,7 +1862,7 @@ fn publishLegacyUrlCompletion(state: *ServerState, id: []u8) void {
     var params: std.Io.Writer.Allocating = .init(state.alloc);
     defer params.deinit();
     params.writer.writeAll("{\"elicitationId\":") catch return;
-    std.json.Stringify.value(id, .{}, &params.writer) catch return;
+    text_utils.writeJsonCompact(id, &params.writer) catch return;
     params.writer.writeByte('}') catch return;
     state.writer.writeNotification(
         state.alloc,
@@ -1790,6 +1897,41 @@ pub fn awaitPermissionDecision(state: *ServerState, id: u64) types.ToolPermissio
 
 pub fn cancelPermissionRequest(state: *ServerState, id: u64) void {
     cancelOutboundRequest(state, id);
+}
+
+/// `beginPermissionRequest` for a command's `fx mcp call`, which the turn's
+/// end takes back with `cancelBridgePermissionRequests`.
+pub fn beginBridgePermissionRequest(state: *ServerState) ?u64 {
+    return beginOutboundRequestFrom(state, .permission, true) catch null;
+}
+
+/// Takes back every `fx mcp call` permission request still open: each
+/// waiting check hears no answer, and the client is told to close each one.
+pub fn cancelBridgePermissionRequests(state: *ServerState) void {
+    var cancelled_ids: [max_pending_outbound]u64 = undefined;
+    var cancelled_count: usize = 0;
+    state.outbound_mutex.lockUncancelable(io_mod.getIo());
+    var pending = state.pending_outbound.iterator();
+    while (pending.next()) |entry| {
+        if (!entry.value_ptr.from_bridge or entry.value_ptr.response != null) continue;
+        entry.value_ptr.response = .{ .cancelled = true };
+        cancelled_ids[cancelled_count] = entry.key_ptr.*;
+        cancelled_count += 1;
+    }
+    state.outbound_cond.broadcast(io_mod.getIo());
+    state.outbound_mutex.unlock(io_mod.getIo());
+    for (cancelled_ids[0..cancelled_count]) |id| publishRequestCancellation(state, id);
+}
+
+/// The open session ends, and with it the agent its commands' `fx mcp call`
+/// acts for. Those commands can outlive it, so the bridge lets their
+/// requests go, and this returns once none uses the session.
+fn endMcpCallAgent(state: *ServerState) void {
+    if (comptime !mcp_call_bridge.supported) return;
+    state.subagent_authority_mutex.lockUncancelable(io_mod.getIo());
+    const id = state.mcp_call_lease.endAgent();
+    state.subagent_authority_mutex.unlock(io_mod.getIo());
+    if (id != 0) mcp_call_bridge.agentEnded(id);
 }
 
 fn dispatchNotification(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message) !void {
@@ -2286,6 +2428,9 @@ fn sessionInputsDurable(session: *const ActiveSessionState) bool {
 fn handleSteeringPrompt(state: *ServerState, alloc: Allocator, msg: *const jsonrpc.Message) !void {
     // libfx kernel hosts steer through `libfx/steer`.
     if (state.cfg.minimalKernel()) return writePromptInProgress(state, alloc, msg.id);
+    if (state.active_prompt) |active| if (!active.accepts_steering) {
+        return writePromptInProgress(state, alloc, msg.id);
+    };
     const params = msg.params_raw orelse return writePromptInProgress(state, alloc, msg.id);
     const parsed = std.json.parseFromSlice(std.json.Value, alloc, params, .{}) catch
         return writePromptInProgress(state, alloc, msg.id);
@@ -2313,6 +2458,12 @@ fn handleSteeringPrompt(state: *ServerState, alloc: Allocator, msg: *const jsonr
         },
         else => return writeSteeringEnqueueError(state, alloc, msg.id, err),
     };
+    if (std.mem.eql(u8, std.mem.trim(u8, text, " \t\r\n"), "/compact")) {
+        return state.writer.writeError(alloc, msg.id, .{
+            .code = ErrorCode.invalid_request,
+            .message = "Compaction cannot steer a running turn",
+        });
+    }
 
     const enqueue_result: struct { err: ?libfx_steering.EnqueueError, accepted_id: ?u64 } = blk: {
         session.session_write_mutex.lockUncancelable(io_mod.getIo());
@@ -2843,9 +2994,9 @@ fn handleKernelSnapshot(
     var open_turn_names_images = false;
     if (yielded) {
         if (stored) |names| {
-            open_turn_names_images = try journal_events.writeOpenTurnNamingImages(&open_turn.writer, journal.open_turn_id.slice(), journal.pending_resume.?, names);
+            open_turn_names_images = try journal_events.writeOpenTurnNamingImages(&open_turn.writer, journal.open_turn_id.slice(), journal.pending_resume.?, names, journal.open_crashes);
         } else {
-            try journal_events.writeOpenTurn(&open_turn.writer, journal.open_turn_id.slice(), journal.pending_resume.?);
+            try journal_events.writeOpenTurn(&open_turn.writer, journal.open_turn_id.slice(), journal.pending_resume.?, journal.open_crashes);
             // An image the session dropped is written by name even here.
             open_turn_names_images = session_codec.checkpointNamesImages(journal.pending_resume.?, null, null);
         }
@@ -3004,6 +3155,7 @@ fn startPromptWithInputId(
     };
     if (!try requireActiveSessionTarget(state, alloc, msg)) return;
     const session = if (state.active_session) |*active| active else unreachable;
+    const accepts_steering = !try prompt_handler.isManualCompactParams(state, session, alloc, msg.params_raw);
     const active = try alloc.create(ActivePrompt);
     errdefer alloc.destroy(active);
     active.* = .{
@@ -3012,6 +3164,7 @@ fn startPromptWithInputId(
         .msg = try cloneMessage(alloc, msg),
         .mode = session.mode,
         .permission_mode = session.permission_mode,
+        .accepts_steering = accepts_steering,
         .v2_input_id = if (comptime has_v2_session_store) unused_v2_input_id else null,
     };
     errdefer jsonrpc.freeMessage(alloc, &active.msg);
@@ -3021,7 +3174,9 @@ fn startPromptWithInputId(
     if (session.yield_requested.swap(false, .seq_cst)) {
         debug_trace.logf("session", "event=libfx_yield_request_cleared session={s} reason=new_prompt", .{session.session_id});
     }
-    session.steering.open(state.alloc);
+    if (accepts_steering) {
+        session.steering.open(state.alloc);
+    }
     if (comptime host_target.is_wasm) {
         unused_v2_input_id = null;
         promptWorkerMain(active);
@@ -3119,6 +3274,7 @@ fn promptWorkerMain(active: *ActivePrompt) void {
         active.permission_mode,
         &active.usage,
         if (comptime has_v2_session_store) active.v2_input_id else null,
+        !active.accepts_steering,
     ) catch |err| .{
         .rpc_error = .{
             .code = ErrorCode.internal_error,
@@ -3340,8 +3496,10 @@ fn parseInitializeRequest(
     allow_libfx: bool,
 ) !InitializeRequest {
     const raw = params orelse return error.InvalidInitializeParams;
-    const parsed = std.json.parseFromSlice(std.json.Value, alloc, raw, .{}) catch
-        return error.InvalidInitializeParams;
+    const parsed = std.json.parseFromSlice(std.json.Value, alloc, raw, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.InvalidInitializeParams,
+    };
     defer parsed.deinit();
     if (parsed.value != .object) return error.InvalidInitializeParams;
 
@@ -3527,7 +3685,7 @@ fn applyTokenPassStartModel(state: *ServerState) void {
 }
 
 const FakeAwakeClock = @import("../core/shared/awake_clock_testing.zig").FakeAwakeClock;
-const HeldCredits = @import("../core/app/credits_lookup_testing.zig").HeldCredits;
+const HeldCredits = @import("../core/gateway/credits_lookup_testing.zig").HeldCredits;
 
 /// A server signed in with an AI Gateway key whose team has no saved Token
 /// Pass answer, on the built-in default model and, unless `clock` is
@@ -3899,9 +4057,9 @@ test "ACP session/new wakes on the Token Pass answer with the real clock" {
     try std.testing.expectEqualStrings(token_pass.default_model, state.selected_model);
 }
 
-fn loadConfiguredStartupState(state: *const ServerState, alloc: Allocator) !app_lifecycle.StartupState {
+fn loadConfiguredStartupState(state: *const ServerState, alloc: Allocator) !startup_state.StartupState {
     if (state.cfg.minimalKernel()) {
-        var startup = try app_lifecycle.loadLibfxStartupState(
+        var startup = try startup_state.loadLibfxStartupState(
             alloc,
             state.cfg.workspace_root_override orelse "/",
             state.cfg.model_override orelse state.cfg.default_model,
@@ -3915,7 +4073,7 @@ fn loadConfiguredStartupState(state: *const ServerState, alloc: Allocator) !app_
     }
     if (state.cfg.home_override) |home_dir| {
         if (state.cfg.workspace_root_override) |workspace_root| {
-            var startup = try app_lifecycle.loadEmbeddedStartupState(
+            var startup = try startup_state.loadEmbeddedStartupState(
                 alloc,
                 home_dir,
                 workspace_root,
@@ -3927,7 +4085,7 @@ fn loadConfiguredStartupState(state: *const ServerState, alloc: Allocator) !app_
             return startup;
         }
     }
-    return app_lifecycle.loadStartupStateForRun(
+    return startup_state.loadStartupStateForRun(
         alloc,
         state.cfg.gateway_provider.oauth_transport,
         state.cfg.secret_store,
@@ -3939,7 +4097,7 @@ fn loadConfiguredStartupState(state: *const ServerState, alloc: Allocator) !app_
     );
 }
 
-fn configureUltrafastStartup(state: *ServerState, startup: *const app_lifecycle.StartupState) void {
+fn configureUltrafastStartup(state: *ServerState, startup: *const startup_state.StartupState) void {
     state.configured_ultrafast_mode = startup.configured_ultrafast_mode;
     state.process_ultrafast_override = state.cfg.ultrafast_override orelse startup.ultrafast_process_override;
     state.ultrafast_mode = state.process_ultrafast_override orelse state.configured_ultrafast_mode;
@@ -3983,14 +4141,20 @@ fn handleInitialize(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message
         }
     }
     if (!state.cfg.minimalKernel()) {
-        try app_lifecycle.applyWorkspaceLaunch(
+        try startup_state.applyWorkspaceLaunch(
             &startup,
             alloc,
             state.cfg.additional_directories,
             state.cfg.saved_directories_suppressed,
         );
     }
+    state.clearStartupNotes();
     for (startup.config_diagnostics) |diagnostic| {
+        if (diagnostic.note()) |text| {
+            const copy = try state.alloc.dupe(u8, text);
+            errdefer state.alloc.free(copy);
+            try state.startup_notes.append(state.alloc, .{ .text = copy, .warning = diagnostic.isWarning() });
+        }
         if (diagnostic.recovery_path != null) {
             debug_trace.logf("config", "acp startup diagnostic layer={s} cause={s} recovery_available=true", .{
                 @tagName(diagnostic.layer),
@@ -4004,7 +4168,12 @@ fn handleInitialize(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message
         }
     }
 
+    // An `initialize` that a cancel or an error reply ended before
+    // `state.initialized` left its values in the state, and the client can
+    // send it again: each value below frees the one it replaces.
+    if (state.workspace_root.len > 0) state.alloc.free(state.workspace_root);
     state.workspace_root = startup.takeWorkspaceRoot();
+    state.workspace_access.deinit(state.alloc);
     state.workspace_access = startup.takeWorkspaceAccess();
 
     if (comptime !host_target.is_wasm) {
@@ -4019,6 +4188,8 @@ fn handleInitialize(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message
         };
     }
 
+    if (state.selected_model.len > 0) state.alloc.free(state.selected_model);
+    state.selected_model = &.{};
     if (state.cfg.model_override) |override| {
         state.selected_model = try alloc.dupe(u8, override);
         alloc.free(startup.takeSelectedModel());
@@ -4039,9 +4210,16 @@ fn handleInitialize(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message
     startup.configured_providers = .{};
     state.cfg.provider_set.definitions = state.configured_providers.definitions;
     state.gateway_source_preference = startup.credential_source_preference;
+    if (state.configured_model.len > 0) state.alloc.free(state.configured_model);
+    state.configured_model = &.{};
     state.configured_model = try alloc.dupe(u8, startup.configured_model);
 
     if (state.cfg.auth_mode == .host_managed or hostManagesRoute(state.cfg, state.provider)) {
+        // No session exists before `initialize` succeeds, so nothing borrows
+        // a sign-in an earlier try adopted.
+        if (state.api_key.len > 0) secret.zeroAndFree(state.alloc, state.api_key);
+        if (state.account_id) |account_id| state.alloc.free(account_id);
+        if (state.gateway_team) |team| state.alloc.free(team);
         state.api_key = &.{};
         state.credential_source = .host_managed;
         state.credential_refresh_after_ms = null;
@@ -4105,6 +4283,7 @@ fn handleInitialize(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message
     }
 
     state.permission_mode = startup.permission_mode;
+    state.permission_rules.deinit(state.alloc);
     state.permission_rules = startup.takePermissionRules();
     state.agent_step_limit = startup.agent_step_limit;
     state.max_tool_result_bytes = startup.max_tool_result_bytes;
@@ -4120,6 +4299,11 @@ fn handleInitialize(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message
     }
     state.effort = startup.effort;
     state.first_call_tool_choice = startup.first_call_tool_choice;
+    freeProviderOrder(state.alloc, state.provider_order);
+    state.provider_order = startup.takeProviderOrder();
+    state.provider_strict = startup.provider_strict;
+    if (state.review_model.len > 0) state.alloc.free(state.review_model);
+    state.review_model = startup.takeReviewModel();
     state.context_enabled = startup.context_enabled;
     state.max_subagents = startup.max_subagents;
     state.session_titles = startup.session_title_generation;
@@ -4131,7 +4315,7 @@ fn handleInitialize(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message
 
     if (comptime !host_target.is_wasm) {
         if (!state.cfg.minimalKernel()) {
-            var loaded_skills = try app_runtime_setup.loadSkills(alloc, state.workspace_root, builtin_skills.root_policy);
+            var loaded_skills = try skill_loading.loadSkills(alloc, state.workspace_root, builtin_skills.root_policy);
             errdefer loaded_skills.deinit(alloc);
             skill_runtime.traceDiagnostics("acp_startup", loaded_skills.diagnostics);
             try state.skills.replaceLoadedWithMods(alloc, loaded_skills.dir, loaded_skills.skills, loaded_skills.diagnostics, loaded_skills.mod_pins);
@@ -4209,19 +4393,30 @@ fn handleInitialize(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message
 /// `gateway_provider.catalog_connect_wait_ms`, as `fx ask`'s does, so a
 /// dead network doesn't hold up the reply for the 20 to 30 seconds its DNS
 /// lookup or connect takes to fail (`CapabilityResolver.resolveWithin`).
+/// EOF or a cancel of the request ends the wait with `error.Cancelled`.
 fn resolveSelectedModelCapabilities(
     state: *ServerState,
     provider: model_catalog.Provider,
 ) model_capabilities.ResolveError!model_capabilities.Capabilities {
-    var cancel_flag = std.atomic.Value(bool).init(false);
+    var watch = inputWatch(state);
+    // Only a catalog that has not loaded waits (`resolveWithin`).
+    if (state.capability_resolver.state == .idle) watch.start();
+    defer watch.stop();
     return state.capability_resolver.resolveWithin(
         state.alloc,
         provider,
-        serverCatalogInput(state, &cancel_flag),
+        serverCatalogInput(state, &watch.cancelled),
         state.selected_model,
         state.cfg.provider_set.select(state.provider).fallbackModelCapabilities(state.selected_model),
         gateway_provider.catalog_connect_wait_ms,
     );
+}
+
+/// Watches the client's input while the reader's thread waits for the
+/// request it handles, so EOF or a cancel of that request ends the wait. A
+/// wait outside the read loop gets a watch that starts nothing.
+fn inputWatch(state: *const ServerState) input_watch.Watch {
+    return .{ .alloc = state.alloc, .reader = state.input_reader, .request = state.handled_request };
 }
 
 /// Whether `initialize`'s `--effort`, `--fast` or `ultrafast_mode` check
@@ -4252,17 +4447,20 @@ fn serverCatalogInput(state: *const ServerState, cancel_flag: ?*std.atomic.Value
 
 /// Takes the catalog's first load once it ends, or loads the catalog when
 /// none ran, for the server's own provider and credential, as `initialize`
-/// did before it stopped waiting. Bounded as
+/// did before it stopped waiting. Bounded, and ended by EOF or a cancel, as
 /// `resolveSelectedModelCapabilities` says. Replies that list models wait on
 /// the same load through `refreshModelCatalogForOptions`. A libfx core loads
 /// no catalog at start.
 fn awaitFirstCatalogLoad(state: *ServerState) model_capabilities.ResolveError!void {
     if (!state.initialized or state.cfg.minimalKernel()) return;
     const provider = catalogProviderFor(state, state.provider) orelse return;
-    const input = serverCatalogInput(state, null);
+    var watch = inputWatch(state);
+    const input = serverCatalogInput(state, &watch.cancelled);
     // A catalog loaded for another provider or access, such as a saved
     // chat's, does not answer for the server's own.
     if (state.capability_resolver.holdsCatalogFor(provider, input.access)) return;
+    watch.start();
+    defer watch.stop();
     try state.capability_resolver.refreshWithin(state.alloc, provider, input, gateway_provider.catalog_connect_wait_ms);
 }
 
@@ -4928,10 +5126,18 @@ fn handleSetConfigOption(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Me
             });
             var catalog = switch (fetched) {
                 .catalog => |catalog| catalog,
-                .failure => return state.writer.writeError(alloc, msg.id, .{
-                    .code = ErrorCode.invalid_request,
-                    .message = "Failed to load provider model catalog",
-                }),
+                .failure => |failure| {
+                    debug_trace.logf("provider", "acp catalog rejected provider={t} category={t} http_status={d}", .{ target, failure.category, if (failure.http_status) |code| @backingInt(code) else 0 });
+                    const message = try catalog_failure_text.reason(alloc, target, failure, .{
+                        .surface = .acp,
+                        .source = if (state.cfg.auth_mode == .host_managed) .host_managed else staged_credential.?.source,
+                    });
+                    defer alloc.free(message);
+                    return state.writer.writeError(alloc, msg.id, .{
+                        .code = ErrorCode.invalid_request,
+                        .message = message,
+                    });
+                },
             };
             defer model_catalog.freeModelCatalog(alloc, &catalog);
             if (target != .configured and catalog.items.len == 0) {
@@ -5099,7 +5305,9 @@ fn handleSetConfigOption(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Me
 /// `gateway_provider.catalog_connect_wait_ms` and keeps the catalog fx
 /// already has (`CapabilityResolver.refreshWithin`), so a dead network does
 /// not hold up the reply, or the prompt sent after it, for the 20 to 30
-/// seconds its DNS lookup or connect takes to fail.
+/// seconds its DNS lookup or connect takes to fail. EOF or a cancel of the
+/// request gives up the wait the same way: the request has done its work,
+/// such as opening a chat, so its reply goes out with the catalog fx has.
 pub fn refreshModelCatalogForOptions(state: *ServerState) !void {
     if (comptime host_target.is_wasm) return;
     if (state.cfg.minimalKernel()) return;
@@ -5118,9 +5326,10 @@ pub fn refreshModelCatalogForOptions(state: *ServerState) !void {
         debug_trace.logf("acp", "event=model_catalog_refresh_skipped session={s} reason=subagents_working", .{active.session_id});
         return;
     };
-    // Restoring the same session can leave its previous cancellation flag set.
-    var cancel_flag = std.atomic.Value(bool).init(false);
-    try state.capability_resolver.refreshWithin(state.alloc, provider, .{
+    // Not the session's own cancel flag: restoring the same session can leave
+    // it set.
+    var watch = inputWatch(state);
+    const input: model_catalog.FetchInput = .{
         .access = if (state.cfg.auth_mode == .host_managed)
             .host_managed
         else
@@ -5131,8 +5340,13 @@ pub fn refreshModelCatalogForOptions(state: *ServerState) !void {
                 active.account_id,
             ),
         .endpoint = state.cfg.gateway_models_path,
-        .cancel_flag = &cancel_flag,
-    }, gateway_provider.catalog_connect_wait_ms);
+        .cancel_flag = &watch.cancelled,
+    };
+    if (state.capability_resolver.refreshDue(provider, input.access)) watch.start();
+    defer watch.stop();
+    state.capability_resolver.refreshWithin(state.alloc, provider, input, gateway_provider.catalog_connect_wait_ms) catch |err| switch (err) {
+        error.Cancelled => debug_trace.logf("acp", "event=model_catalog_refresh_cancelled session={s}", .{active.session_id}),
+    };
 }
 
 fn commitActiveSessionProvider(
@@ -5606,9 +5820,9 @@ const SettingHookFields = struct {
 };
 
 /// The ConfigChange fields of a Fast or Ultrafast change, the same ones the TUI sends: the
-/// `onOffSettingChange` of app_agent_runtime, with the setting's enum name as the key.
+/// `setting_change.onOffSettingChange`, with the setting's enum name as the key.
 fn speedHookFields(setting: settings_catalog.SettingId, enabled: bool) SettingHookFields {
-    const change = app_agent_runtime.onOffSettingChange(setting, enabled);
+    const change = setting_change.onOffSettingChange(setting, enabled);
     return .{
         .source = change.source,
         .key = @tagName(change.setting),
@@ -5812,7 +6026,7 @@ pub const StartingMode = struct {
 pub fn loadStartingMode(state: *ServerState, alloc: Allocator) StartingMode {
     if (comptime !host_target.is_wasm) {
         if (!state.cfg.minimalKernel() and state.workspace_root.len > 0) {
-            if (app_lifecycle.loadSavedPermissionMode(alloc, state.cfg.home_override, state.workspace_root)) |saved| {
+            if (startup_state.loadSavedPermissionMode(alloc, state.cfg.home_override, state.workspace_root)) |saved| {
                 state.permission_mode = saved;
             } else |err| {
                 debug_trace.logf("acp", "permission_mode_reload_failed kept={s} err={s}", .{
@@ -5968,6 +6182,116 @@ test "ACP initialize request validation requires a uint16 protocol version" {
             parseInitializeRequest(alloc, case.params, false),
         );
     }
+}
+
+test "FXC-2206: ACP initialize params return OutOfMemory when the parse runs out of memory, and bad JSON stays invalid" {
+    var once: testing_allocator.OneShotFailure = .{ .child = testing_allocator.no_resize, .fail_index = 0 };
+    try std.testing.expectError(
+        error.OutOfMemory,
+        parseInitializeRequest(once.allocator(), "{\"protocolVersion\":1}", false),
+    );
+    try std.testing.expect(once.induced);
+    try std.testing.expectError(
+        error.InvalidInitializeParams,
+        parseInitializeRequest(std.testing.allocator, "{", false),
+    );
+}
+
+test "initialize sent again after a cancel in its catalog wait frees what the first try set and the sign-in before it" {
+    if (@import("builtin").single_threaded) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    // The catalog's first load holds until the test lets it go, so the first
+    // `initialize`, which waits for it, ends only by the end of the input.
+    const HeldCatalog = struct {
+        released: std.Io.Event = .unset,
+
+        fn fetch(raw: ?*anyopaque, _: Allocator, _: model_catalog.FetchInput) Allocator.Error!model_catalog.ProviderResult {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.released.waitUncancelable(io_mod.getIo());
+            return .{ .failure = .{ .category = .transport } };
+        }
+    };
+    const Discard = struct {
+        fn write(_: ?*anyopaque, _: []const u8) !void {}
+    };
+    // The client's input, a pipe that ends before the first try.
+    const Input = struct {
+        fds: [2]std.posix.fd_t,
+
+        fn read(raw: ?*anyopaque, destination: []u8) usize {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            return std.posix.read(self.fds[0], destination) catch 0;
+        }
+    };
+    var home = std.testing.tmpDir(.{});
+    defer home.cleanup();
+    const home_path = try io_mod.dirRealpathAlloc(alloc, home.dir, ".");
+    defer alloc.free(home_path);
+    // A rule, a provider order, and a review model in the profile's settings,
+    // so each try reads all three.
+    try home.dir.createDirPath(io, ".fx");
+    try home.dir.writeFile(io, .{
+        .sub_path = ".fx/settings.json",
+        .data = "{\"permission\":{\"bash\":{\"rm -rf *\":\"deny\"}},\"provider_order\":[\"azure\"],\"review_model\":\"openai/test-review-model\"}",
+    });
+    // A directory beside the workspace, so each try sets workspace access.
+    var extra = std.testing.tmpDir(.{});
+    defer extra.cleanup();
+    const extra_path = try io_mod.dirRealpathAlloc(alloc, extra.dir, ".");
+    defer alloc.free(extra_path);
+    var input: Input = .{ .fds = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true }) };
+    defer _ = std.c.close(input.fds[0]);
+    _ = std.c.close(input.fds[1]);
+    var reader = jsonrpc.Reader.initCallback(&input, Input.read);
+    defer reader.deinit();
+    reader.fd = input.fds[0];
+    var catalog: HeldCatalog = .{};
+
+    var cfg = prompt_handler.testServerConfig();
+    cfg.home_override = home_path;
+    cfg.workspace_root_override = home_path;
+    cfg.additional_directories = &.{extra_path};
+    cfg.auth_mode = .host_managed;
+    // `--fast` reads the catalog, so `initialize` waits for its first load.
+    cfg.fast_override = true;
+    cfg.provider_set.gateway.model_catalog = .{ .context = &catalog, .fetch_fn = HeldCatalog.fetch, .reports_connection = true };
+    var state = ServerState{
+        .alloc = alloc,
+        .cfg = cfg,
+        .writer = jsonrpc.Writer.initCallback(null, Discard.write),
+        .input_reader = &reader,
+    };
+    // `std.testing.allocator` reports what the first try set and the second
+    // did not free, and the sign-in before it that the first did not free.
+    defer state.deinit();
+    defer catalog.released.set(io);
+    // A sign-in from before, which the host-managed path replaces.
+    state.api_key = try alloc.dupe(u8, "prior-api-key");
+    state.account_id = try alloc.dupe(u8, "prior-account");
+    state.gateway_team = try alloc.dupe(u8, "prior-team");
+    var msg = try jsonrpc.parseMessage(alloc, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":1}}");
+    defer jsonrpc.freeMessage(alloc, &msg);
+    state.handled_request = &msg;
+    defer state.handled_request = null;
+
+    try std.testing.expectError(error.Cancelled, handleInitialize(&state, alloc, &msg));
+    try std.testing.expect(!state.initialized);
+    // The first try changed the state before its wait.
+    try std.testing.expect(state.workspace_root.len > 0);
+    try std.testing.expect(state.selected_model.len > 0);
+    try std.testing.expect(state.configured_model.len > 0);
+    try std.testing.expect(state.workspace_access.entries.len > 0);
+    try std.testing.expect(state.permission_rules.rules.len > 0);
+    try std.testing.expectEqualDeep(@as([]const []const u8, &.{"azure"}), state.provider_order);
+    try std.testing.expectEqualStrings("openai/test-review-model", state.review_model);
+    try std.testing.expectEqual(@as(usize, 0), state.api_key.len);
+    try std.testing.expect(state.account_id == null);
+    try std.testing.expect(state.gateway_team == null);
+
+    // The client sends `initialize` again, after the load ended.
+    catalog.released.set(io);
+    handleInitialize(&state, alloc, &msg) catch |err| try std.testing.expectEqual(error.Cancelled, err);
 }
 
 test "ACP initialize reads session.notices as advertised only for an object" {
@@ -7096,6 +7420,9 @@ test "ACP setConfigOption provider=google reports Google guidance when no creden
         }
     };
     state.cfg.auth_mode = .local;
+    // `cfg` starts undefined, so the provider switch must not find a
+    // host-managed route in whatever bytes the stack held (`hostManagesRoute`).
+    state.cfg.provider_auth_mode = .local;
     state.cfg.credential_override = null;
     state.cfg.minimal_kernel = false;
     state.cfg.gateway_provider = .{

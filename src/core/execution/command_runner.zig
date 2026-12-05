@@ -1,9 +1,11 @@
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const builtin = @import("builtin");
 const debug_trace = @import("../shared/debug_trace.zig");
 const command_contract = @import("command_contract.zig");
 const command_environment = @import("command_environment.zig");
 const process_tree = @import("process_tree.zig");
+const process_group = @import("../shared/process_group.zig");
 const io_mod = @import("../shared/io.zig");
 const poll_once = @import("../shared/poll_once.zig");
 const mem_utils = @import("../shared/mem_utils.zig");
@@ -17,6 +19,8 @@ const types = @import("../shared/types.zig");
 const shell_resolver = @import("../terminal/shell_resolver.zig");
 const shell_snapshot = @import("../terminal/shell_snapshot.zig");
 const darwin_process_spawn = @import("../shared/darwin_process_spawn.zig");
+const child_env = @import("../child_env/child_env.zig");
+const testing_pid = @import("../shared/testing_pid.zig");
 
 const Allocator = std.mem.Allocator;
 pub const CommandOutputStream = command_contract.CommandOutputStream;
@@ -50,7 +54,10 @@ pub const Config = struct {
     /// launch gets the stop a `stop` gets (`graceful`): SIGTERM, then SIGKILL
     /// after the grace, so the runner can clean up its remote command (spec L3, R2.3).
     timeout_stop: TimeoutStop = .force,
-    /// Variables added to the command's environment after `AI_AGENT`,
+    /// Where the agent that runs the command runs, for the variables
+    /// `child_env` gives the command. Borrowed for the run.
+    identity: child_env.Identity = .{},
+    /// Variables added to the command's environment after `child_env`'s,
     /// such as the `fx mcp call` bridge's address. Borrowed for the run.
     extra_environment: []const EnvironmentVariable = &.{},
     /// Optional lifecycle hooks for the spawned command process (`pid` is valid
@@ -65,15 +72,8 @@ pub const EnvironmentVariable = struct {
     value: []const u8,
 };
 
-const ai_agent_env = "AI_AGENT";
-const ai_agent_name = "fx";
-
-pub fn applyAgentEnvironment(environment: *std.process.Environ.Map) !void {
-    try environment.put(ai_agent_env, ai_agent_name);
-}
-
 fn applyCommandEnvironment(environment: *std.process.Environ.Map, cfg: Config) !void {
-    try applyAgentEnvironment(environment);
+    try child_env.apply(environment, cfg.identity);
     for (cfg.extra_environment) |variable| try environment.put(variable.name, variable.value);
 }
 
@@ -142,6 +142,12 @@ const foreground_session_replace_failure_marker_bytes =
     foreground_session_replace_failure_prefix.len +
     foreground_session_failure_nonce_hex_bytes + 1;
 const foreground_session_force_signal = std.posix.SIG.USR1;
+comptime {
+    // A close's stop asks a supervisor to stop through the process door.
+    if (supports_foreground_session) {
+        std.debug.assert(foreground_session_force_signal == process_group.supervisor_stop_signal);
+    }
+}
 const ForegroundSessionTerminationRequest = enum(std.c.sig_atomic_t) {
     none,
     graceful,
@@ -230,17 +236,17 @@ fn formatForegroundSessionControl(
     at_deadline: ForegroundSessionTerminationRequest,
 ) ![]const u8 {
     const deadline_text = if (deadline_ms) |value|
-        try scratch.print("{d}", .{value})
+        try fmt_rt.allocPrint(scratch, "{d}", .{value})
     else
         "none";
     if (at_deadline == .graceful) {
         const grace = termination_grace_ms orelse foreground_target_termination_grace_ms;
         if (grace <= 0) return error.InvalidTerminationGrace;
-        return scratch.print("{s}:{d}:graceful", .{ deadline_text, grace });
+        return fmt_rt.allocPrint(scratch, "{s}:{d}:graceful", .{ deadline_text, grace });
     }
     const grace = termination_grace_ms orelse return deadline_text;
     if (grace <= 0) return error.InvalidTerminationGrace;
-    return scratch.print("{s}:{d}", .{ deadline_text, grace });
+    return fmt_rt.allocPrint(scratch, "{s}:{d}", .{ deadline_text, grace });
 }
 
 /// The request a deadline makes: a graceful stop for a runner launch (spec L3),
@@ -495,6 +501,9 @@ const ChildWaiter = struct {
     /// Set with `ready`, so a loop that waits on it wakes when the child exits.
     done: std.Io.Event = .unset,
     result: std.process.Child.WaitError!std.process.Child.Term = undefined,
+    /// The child's entry in the process door, released as soon as the wait
+    /// reaps it.
+    door_slot: ?process_group.Slot = null,
     /// When the wait returned. Valid once `ready` is observed.
     completed_ms: i64 = 0,
     future: ?std.Io.Future(void) = null,
@@ -516,6 +525,8 @@ const ChildWaiter = struct {
 
     fn waitMain(self: *ChildWaiter) void {
         self.result = self.child.wait(self.io);
+        // Right after the reap, so no stop names the id once it is free.
+        if (self.door_slot) |slot| process_group.release(slot);
         self.completed_ms = io_mod.milliTimestamp();
         self.ready.store(true, .release);
         self.done.set(self.io);
@@ -1636,7 +1647,7 @@ fn executeProcessWithInput(
     var environment = try io_mod.cloneEnvironMap(scratch);
     defer environment.deinit();
     try applyCommandEnvironment(&environment, cfg);
-    var child = try std.process.spawn(io_mod.getIo(), .{
+    const spawned = try process_group.spawn(io_mod.getIo(), .{
         .argv = argv,
         .stdin = if (closed_input) .pipe else .ignore,
         .stdout = .pipe,
@@ -1644,7 +1655,10 @@ fn executeProcessWithInput(
         .cwd = .{ .path = cwd },
         .environ_map = &environment,
         .pgid = if (isolate_process_group and builtin.target.os.tag != .windows and builtin.target.os.tag != .wasi) 0 else null,
-    });
+    }, .{});
+    // Released at the end, after the cleanup below reaped the process.
+    defer process_group.release(spawned.slot);
+    var child = spawned.child;
     if (child.stdin) |input| {
         input.close(io_mod.getIo());
         child.stdin = null;
@@ -1670,6 +1684,7 @@ fn executeProcessWithInput(
         null,
         process_group_id,
         .process_group,
+        spawned.slot,
     );
     const duration_ms = elapsedMs(started_ms, io_mod.milliTimestamp());
 
@@ -1761,15 +1776,20 @@ fn executeProcessWithDetachedSession(
     try helper_argv.appendSlice(scratch, argv);
 
     const started_ms = io_mod.milliTimestamp();
-    // The supervisor passes its environment through to the target shell.
-    var child = try std.process.spawn(io_mod.getIo(), .{
+    // The supervisor passes its environment through to the target shell. A
+    // close's stop gives it its force request, and it stops the command's
+    // tree.
+    const spawned = try process_group.spawn(io_mod.getIo(), .{
         .argv = helper_argv.items,
         .stdin = .pipe,
         .stdout = .pipe,
         .stderr = .pipe,
         .cwd = .{ .path = cwd },
         .environ_map = environ_map,
-    });
+    }, .{ .supervisor = true });
+    // Released at the end, after the cleanup below reaped the supervisor.
+    defer process_group.release(spawned.slot);
+    var child = spawned.child;
 
     var output = OutputCollector.init(scratch, cfg);
     defer output.deinit();
@@ -1809,6 +1829,7 @@ fn executeProcessWithDetachedSession(
         &launch_failure_probe,
         process_group_id,
         .foreground_supervisor,
+        spawned.slot,
     );
     // Judge the deadline at the supervisor's exit, not after the output drain.
     collected.source = reconcileForegroundTerminationSource(
@@ -1836,28 +1857,30 @@ fn executeProcessWithDetachedSession(
 /// has no controlling terminal: an interactive login shell can neither stop
 /// on nor draw over the terminal fx runs in. The target's stdin is empty;
 /// stdout and stderr are pipes. `child.stdin` stays open as the supervisor's
-/// lifeline: closing it ends the session. The caller owns the child and ends
-/// the session with `finishDetachedSession`.
+/// lifeline: closing it ends the session. The caller owns the session and
+/// ends it with `finishDetachedSession`.
 pub fn spawnDetachedSession(
     scratch: Allocator,
     argv: []const []const u8,
     cwd: []const u8,
     environ_map: ?*const std.process.Environ.Map,
-) !std.process.Child {
+) !DetachedSession {
     if (comptime !supports_foreground_session) return error.OperationUnsupported;
     const executable = try foregroundSessionExecutable(scratch);
     var helper_argv: std.ArrayList([]const u8) = .empty;
     try helper_argv.appendSlice(scratch, &.{ executable, foreground_session_token, "none" });
     try helper_argv.appendSlice(scratch, argv);
     const started_ms = io_mod.milliTimestamp();
-    var child = try std.process.spawn(io_mod.getIo(), .{
+    const spawned = try process_group.spawn(io_mod.getIo(), .{
         .argv = helper_argv.items,
         .stdin = .pipe,
         .stdout = .pipe,
         .stderr = .pipe,
         .cwd = .{ .path = cwd },
         .environ_map = environ_map,
-    });
+    }, .{ .supervisor = true });
+    errdefer process_group.release(spawned.slot);
+    var child = spawned.child;
     debug_trace.logf("core", "detached session supervisor spawned pid={?d} elapsed_ms={d}", .{
         child.id,
         io_mod.milliTimestamp() - started_ms,
@@ -1889,8 +1912,15 @@ pub fn spawnDetachedSession(
         child.id,
         io_mod.milliTimestamp() - started_ms,
     });
-    return child;
+    return .{ .child = child, .slot = spawned.slot };
 }
+
+/// A session from `spawnDetachedSession`: its supervisor, and the entry the
+/// process door lists it in until `finishDetachedSession` reaps it.
+pub const DetachedSession = struct {
+    child: std.process.Child,
+    slot: process_group.Slot,
+};
 
 /// Ends a live session from `spawnDetachedSession` and returns how its
 /// supervisor exited. Closing the lifeline makes the supervisor stop the
@@ -1900,8 +1930,11 @@ pub fn spawnDetachedSession(
 /// process group is killed only if it is still running after
 /// `detached_session_exit_wait_ms`.
 pub fn finishDetachedSession(
-    child: *std.process.Child,
+    session: *DetachedSession,
 ) std.process.Child.WaitError!std.process.Child.Term {
+    // After the wait below reaped the supervisor.
+    defer process_group.release(session.slot);
+    const child = &session.child;
     const io = io_mod.getIo();
     const pid = child.id.?;
     if (child.stdin) |lifeline| {
@@ -1910,6 +1943,7 @@ pub fn finishDetachedSession(
     }
     debug_trace.logf("core", "detached session lifeline closed pid={d}", .{pid});
     var waiter = ChildWaiter.init(child);
+    waiter.door_slot = session.slot;
     waiter.start() catch |err| {
         // The supervisor still exits on its own, so wait for it here.
         debug_trace.logf("core", "detached session exit watch unavailable pid={d} err={s}", .{ pid, @errorName(err) });
@@ -2033,7 +2067,7 @@ fn executeProcessWithScriptUnisolated(
     environ_map: ?*const std.process.Environ.Map,
 ) !CollectedProcess {
     const started_ms = io_mod.milliTimestamp();
-    var child = try std.process.spawn(io_mod.getIo(), .{
+    const spawned = try process_group.spawn(io_mod.getIo(), .{
         .argv = argv,
         .stdin = .pipe,
         .stdout = .pipe,
@@ -2041,7 +2075,10 @@ fn executeProcessWithScriptUnisolated(
         .cwd = .{ .path = cwd },
         .pgid = if (builtin.target.os.tag != .windows and builtin.target.os.tag != .wasi) 0 else null,
         .environ_map = environ_map,
-    });
+    }, .{});
+    // Released at the end, after the cleanup below reaped the process.
+    defer process_group.release(spawned.slot);
+    var child = spawned.child;
 
     var output = OutputCollector.init(scratch, cfg);
     defer output.deinit();
@@ -2067,6 +2104,7 @@ fn executeProcessWithScriptUnisolated(
         null,
         process_group_id,
         .process_group,
+        spawned.slot,
     );
     const duration_ms = elapsedMs(started_ms, io_mod.milliTimestamp());
 
@@ -2222,18 +2260,18 @@ fn artifactName(
     stem: []const u8,
     suffix: []const u8,
 ) ![]u8 {
-    return alloc.print("{s}{s}", .{ stem, suffix });
+    return fmt_rt.allocPrint(alloc, "{s}{s}", .{ stem, suffix });
 }
 
 fn artifactPath(alloc: Allocator, dir: []const u8, stem: []const u8, suffix: []const u8) ![]u8 {
-    const name = try alloc.print("{s}{s}", .{ stem, suffix });
+    const name = try fmt_rt.allocPrint(alloc, "{s}{s}", .{ stem, suffix });
     defer alloc.free(name);
     return std.Io.Dir.path.join(alloc, &.{ dir, name });
 }
 
 fn fallbackCommandArtifactDir(alloc: Allocator) ![]u8 {
     const temp_root = io_mod.getenv("TMPDIR") orelse "/tmp";
-    const pid_text = try alloc.print("{d}", .{currentProcessId()});
+    const pid_text = try fmt_rt.allocPrint(alloc, "{d}", .{currentProcessId()});
     defer alloc.free(pid_text);
     return std.Io.Dir.path.join(alloc, &.{ temp_root, command_artifact_fallback_dir_name, pid_text });
 }
@@ -4008,11 +4046,13 @@ fn collectSpawnedProcess(
     launch_failure_probe: ?*ForegroundLaunchFailureProbe,
     process_group_id: ?std.posix.pid_t,
     termination_protocol: TerminationProtocol,
+    door_slot: ?process_group.Slot,
 ) !CollectedTermination {
     var observer = ProcessObserver.init(child) catch |err| {
         cleanupChild(child);
         return err;
     };
+    observer.waiter.door_slot = door_slot;
     defer observer.deinit();
     observer.start() catch |err| {
         debug_trace.logf(
@@ -4413,6 +4453,49 @@ test "agent environment preserves the supplied environment without mutating it" 
     try std.testing.expectEqualStrings("other-agent", environment.get("AI_AGENT").?);
 }
 
+test "command environment clears inherited FX_SESSION_ID unless session_id is non-empty" {
+    if (builtin.target.os.tag != .macos and builtin.target.os.tag != .linux) return error.SkipZigTest;
+
+    var environment = std.process.Environ.Map.init(std.testing.allocator);
+    defer environment.deinit();
+    try environment.put("FX_SESSION_ID", "outer-session");
+
+    var scratch_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer scratch_state.deinit();
+    const cleared = try executeProcessWithScript(
+        scratch_state.allocator(),
+        .{ .max_command_output_bytes = 4096 },
+        &.{ "/bin/sh", "-c", "printf '%s' \"${FX_SESSION_ID-unset}\"" },
+        "/tmp",
+        "",
+        &environment,
+    );
+    try std.testing.expectEqualStrings("unset", cleared.stdout);
+    try std.testing.expectEqualStrings("outer-session", environment.get("FX_SESSION_ID").?);
+
+    const cleared_empty = try executeProcessWithScript(
+        scratch_state.allocator(),
+        .{ .max_command_output_bytes = 4096, .identity = .{ .session_id = "" } },
+        &.{ "/bin/sh", "-c", "printf '%s' \"${FX_SESSION_ID-unset}\"" },
+        "/tmp",
+        "",
+        &environment,
+    );
+    try std.testing.expectEqualStrings("unset", cleared_empty.stdout);
+    try std.testing.expectEqualStrings("outer-session", environment.get("FX_SESSION_ID").?);
+
+    const overridden = try executeProcessWithScript(
+        scratch_state.allocator(),
+        .{ .max_command_output_bytes = 4096, .identity = .{ .session_id = "inner-subagent" } },
+        &.{ "/bin/sh", "-c", "printf '%s' \"${FX_SESSION_ID-unset}\"" },
+        "/tmp",
+        "",
+        &environment,
+    );
+    try std.testing.expectEqualStrings("inner-subagent", overridden.stdout);
+    try std.testing.expectEqualStrings("outer-session", environment.get("FX_SESSION_ID").?);
+}
+
 test "authorized command executes exactly once" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -4586,6 +4669,7 @@ test "a graceful deadline control round-trips, and a control with no mode keeps 
 }
 
 fn expectProcessGoneWithinForTest(pid: std.posix.pid_t, timeout_ms: i64) !void {
+    _ = testing_pid.check(pid) catch return error.TestUnexpectedResult;
     const deadline_ms = io_mod.milliTimestamp() + timeout_ms;
     while (io_mod.milliTimestamp() < deadline_ms) {
         std.posix.kill(pid, @fromBackingInt(@intCast(0))) catch |err| switch (err) {
@@ -4664,9 +4748,11 @@ test "foreground session owner loss kills the target and descendant before delay
     defer alloc.free(quoted_pids);
     const quoted_effect = try shellQuote(alloc, effect_path);
     defer alloc.free(quoted_effect);
-    // Keep a write window open, but publish readiness only after the PID record is complete.
+    // Keep a write window open, but publish readiness only after the PID
+    // record is complete. The temp file is named for this shell, as every
+    // test pid writer's is.
     const target_script = try alloc.print(
-        "sleep 30 & child=$!; (sleep 0.05; printf '%s %s' \"$$\" \"$child\") > {s}.pending && mv {s}.pending {s}; sleep 3; printf FINISHED > {s}",
+        "sleep 30 & child=$!; (sleep 0.05; printf '%s %s' \"$$\" \"$child\") > {s}.$$.pending && mv {s}.$$.pending {s}; sleep 3; printf FINISHED > {s}",
         .{ quoted_pids, quoted_pids, quoted_pids, quoted_effect },
     );
     defer alloc.free(target_script);
@@ -4698,17 +4784,21 @@ test "foreground session owner loss kills the target and descendant before delay
     defer alloc.free(pids_text);
     try std.testing.expectEqual(true, pids_text.len > 0);
     var pids = std.mem.tokenizeAny(u8, pids_text, " \r\n\t");
-    const target_pid = try std.fmt.parseInt(std.posix.pid_t, pids.next() orelse return error.TestUnexpectedResult, 10);
-    const descendant_pid = try std.fmt.parseInt(std.posix.pid_t, pids.next() orelse return error.TestUnexpectedResult, 10);
+    const target_pid = try testing_pid.parse(pids.next() orelse return error.TestUnexpectedResult);
+    const descendant_pid = try testing_pid.parse(pids.next() orelse return error.TestUnexpectedResult);
     try std.testing.expect(pids.next() == null);
-    defer signalProcess(target_pid, std.posix.SIG.KILL) catch {};
-    defer signalProcess(descendant_pid, std.posix.SIG.KILL) catch {};
+    var target_alive = true;
+    var descendant_alive = true;
+    defer if (target_alive) signalProcess(target_pid, std.posix.SIG.KILL) catch {};
+    defer if (descendant_alive) signalProcess(descendant_pid, std.posix.SIG.KILL) catch {};
 
     owner_write.close(io_mod.getIo());
     owner_open = false;
     _ = try child.wait(io_mod.getIo());
     try expectProcessGoneWithinForTest(target_pid, 2_000);
+    target_alive = false;
     try expectProcessGoneWithinForTest(descendant_pid, 2_000);
+    descendant_alive = false;
     try std.testing.expect(!absoluteFileExists(effect_path));
 }
 
@@ -4727,9 +4817,10 @@ test "finishing a detached session leaves cleanup to its supervisor" {
     // The descendant leaves the supervisor's process group before it records
     // its PID, so killing that group cannot stop it. Only the supervisor's
     // own cleanup can. It ignores SIGHUP: the kernel's hang-up of an orphaned group could end it.
+    // Its temp file is named for its own PID, as every test pid writer's is.
     const script = try alloc.print(
         "python3 -c 'import os,signal,sys,time; signal.signal(signal.SIGHUP,signal.SIG_IGN); os.setpgid(0,0); p=sys.argv[1]; " ++
-            "open(p+\".pending\",\"w\").write(str(os.getpid())); os.rename(p+\".pending\",p); " ++
+            "t=p+\".\"+str(os.getpid())+\".pending\"; open(t,\"w\").write(str(os.getpid())); os.rename(t,p); " ++
             "time.sleep(30)' {s} & wait",
         .{quoted_pid},
     );
@@ -4756,12 +4847,14 @@ test "finishing a detached session leaves cleanup to its supervisor" {
     }
     const pid_text = try readAbsoluteFile(alloc, pid_path, 32);
     defer alloc.free(pid_text);
-    const descendant_pid = try std.fmt.parseInt(std.posix.pid_t, pid_text, 10);
-    defer signalProcess(descendant_pid, std.posix.SIG.KILL) catch {};
+    const descendant_pid = try testing_pid.parse(pid_text);
+    var descendant_alive = true;
+    defer if (descendant_alive) signalProcess(descendant_pid, std.posix.SIG.KILL) catch {};
 
     finished = true;
     _ = try finishDetachedSession(&child);
     try expectProcessGoneWithinForTest(descendant_pid, 2_000);
+    descendant_alive = false;
 }
 
 test "foreground session bootstrap EOF executes no target" {
@@ -6209,11 +6302,7 @@ test "timeout terminates foreground process group descendants" {
 
     const pid_text = try readAbsoluteFile(alloc, ready_path, 64);
     defer alloc.free(pid_text);
-    const pid = try std.fmt.parseInt(
-        std.posix.pid_t,
-        std.mem.trim(u8, pid_text, " \t\r\n"),
-        10,
-    );
+    const pid = try testing_pid.parse(pid_text);
 
     const started_ms = io_mod.milliTimestamp();
     while (true) {
@@ -6354,16 +6443,23 @@ test "timeout terminates environment-sanitized double-fork descendants" {
     defer pids.deinit(alloc);
     var lines = std.mem.tokenizeAny(u8, pid_text, " \t\r\n");
     while (lines.next()) |line| {
-        try pids.append(alloc, try std.fmt.parseInt(std.posix.pid_t, line, 10));
+        const pid = try testing_pid.parse(line);
+        try pids.append(alloc, pid);
     }
-    defer for (pids.items) |pid| {
+    // Pids before `gone` are confirmed exited, so the cleanup signals only the rest.
+    var gone: usize = 0;
+    defer for (pids.items[gone..]) |pid| {
         std.posix.kill(pid, std.posix.SIG.KILL) catch {};
     };
     try std.testing.expectEqual(@as(usize, 16), pids.items.len);
-    for (pids.items) |pid| try expectProcessGone(pid);
+    for (pids.items) |pid| {
+        try expectProcessGone(pid);
+        gone += 1;
+    }
 }
 
 fn expectProcessGone(pid: std.posix.pid_t) !void {
+    _ = testing_pid.check(pid) catch return error.TestUnexpectedResult;
     const started_ms = io_mod.milliTimestamp();
     while (true) {
         if (!try process_tree.processIsAlive(std.testing.allocator, pid)) return;
@@ -6766,9 +6862,11 @@ test "natural command completion stops a same-session process that left the proc
 
     const pids = try readPidsForTest(alloc, pid_path);
     defer alloc.free(pids);
-    defer stopProcessesForTest(pids);
+    var pids_alive = true;
+    defer if (pids_alive) stopProcessesForTest(pids);
     try std.testing.expectEqual(@as(usize, 1), pids.len);
     try expectProcessGone(pids[0]);
+    pids_alive = false;
 }
 
 test "natural completion keeps its exit when the deadline passes during the output drain" {
@@ -7126,13 +7224,50 @@ fn readPidsForTest(alloc: Allocator, path: []const u8) ![]std.posix.pid_t {
     errdefer pids.deinit(alloc);
     var tokens = std.mem.tokenizeAny(u8, text, " \t\r\n");
     while (tokens.next()) |token| {
-        try pids.append(alloc, try std.fmt.parseInt(std.posix.pid_t, token, 10));
+        const pid = try testing_pid.parse(token);
+        try pids.append(alloc, pid);
     }
     return pids.toOwnedSlice(alloc);
 }
 
 fn stopProcessesForTest(pids: []const std.posix.pid_t) void {
-    for (pids) |pid| std.posix.kill(pid, std.posix.SIG.KILL) catch {};
+    for (pids) |pid| {
+        _ = testing_pid.check(pid) catch continue;
+        // A process that already exited has nothing left to stop, so its kill error is not a test failure.
+        std.posix.kill(pid, std.posix.SIG.KILL) catch {};
+    }
+}
+
+test "the process-gone probes refuse a pid that names no one process before they signal anything, and stopProcessesForTest signals none" {
+    if (builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return;
+
+    for ([_]std.posix.pid_t{ 1, 0, -1, std.math.minInt(std.posix.pid_t) }) |pid| {
+        try std.testing.expectError(error.TestUnexpectedResult, expectProcessGoneWithinForTest(pid, 1000));
+        try std.testing.expectError(error.TestUnexpectedResult, expectProcessGone(pid));
+    }
+    stopProcessesForTest(&.{ 1, 0, -1, std.math.minInt(std.posix.pid_t) });
+}
+
+test "readPidsForTest reads every pid in the file and refuses a file with one that names no one process" {
+    if (builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return;
+
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(workspace);
+    const pid_path = try std.Io.Dir.path.join(alloc, &.{ workspace, "pids" });
+    defer alloc.free(pid_path);
+
+    try tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = "pids", .data = "12 34\n" });
+    const pids = try readPidsForTest(alloc, pid_path);
+    defer alloc.free(pids);
+    try std.testing.expectEqualSlices(std.posix.pid_t, &.{ 12, 34 }, pids);
+
+    for ([_][]const u8{ "12 0", "-1", "-2147483648", "12 x" }) |text| {
+        try tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = "pids", .data = text });
+        try std.testing.expectError(error.NotOneProcess, readPidsForTest(alloc, pid_path));
+    }
 }
 
 test "cancellation preserves grace and removes an escaped descendant" {
@@ -7545,6 +7680,7 @@ test "collectSpawnedProcess aborts process group before reporting exit on drain 
         null,
         pgid,
         .process_group,
+        null,
     );
 
     try std.testing.expectEqual(command_contract.CommandStatus.indeterminate, collected.status);
@@ -7606,6 +7742,7 @@ test "collectSpawnedProcess aborts process group before reporting exit on drain 
             null,
             unwind_pgid,
             .process_group,
+            null,
         ),
     );
     try std.testing.expectEqual(@as(usize, 1), unwind.started_count);
@@ -7625,7 +7762,15 @@ test "processGroupAliveFromProbe settles PermissionDenied only when zero live gr
     try std.testing.expectEqual(true, processGroupAliveFromProbe(.other_error, 0));
 }
 
-fn runReadyWaiterAbortCase(alloc: Allocator, pgid: std.posix.pid_t, child: *std.process.Child, fail_early: bool) !void {
+const AbortCaseFailure = enum { none, before_abort, after_gone_check };
+
+/// Stands for a gone check that fails, after the process is really gone.
+fn goneCheck(pid: std.posix.pid_t, fail_at: AbortCaseFailure) !void {
+    try expectProcessGone(pid);
+    if (fail_at == .after_gone_check) return error.TestInjectedFailure;
+}
+
+fn runReadyWaiterAbortCase(alloc: Allocator, pgid: std.posix.pid_t, child: *std.process.Child, fail_at: AbortCaseFailure, cleanup_kills: *u32) !void {
     const io = io_mod.getIo();
     var observer = try ProcessObserver.init(child);
     defer observer.deinit();
@@ -7635,12 +7780,17 @@ fn runReadyWaiterAbortCase(alloc: Allocator, pgid: std.posix.pid_t, child: *std.
 
     const raw_pid = try io_mod.readFileToEnd(alloc, &observer.stdout, 64);
     defer alloc.free(raw_pid);
-    const trimmed_pid = std.mem.trim(u8, raw_pid, " \t\r\n");
-    const bg_pid = try std.fmt.parseInt(std.posix.pid_t, trimmed_pid, 10);
-    // Best-effort test cleanup: the background child may already have exited.
-    defer _ = std.posix.kill(bg_pid, std.posix.SIG.KILL) catch {};
+    const bg_pid = try testing_pid.parse(raw_pid);
+    // Until the abort is seen to end it, so its pid is never signalled after another process may reuse it.
+    var bg_alive = true;
+    defer if (bg_alive) {
+        // In the injected failure after the gone check the process is known to be gone, so the count stands for
+        // the kill and no signal goes to a pid that may be reused.
+        cleanup_kills.* += 1;
+        if (fail_at != .after_gone_check) _ = std.posix.kill(bg_pid, std.posix.SIG.KILL) catch {};
+    };
 
-    if (fail_early) return error.TestInjectedFailure;
+    if (fail_at == .before_abort) return error.TestInjectedFailure;
 
     try observer.waiter.done.waitTimeout(io, .{ .duration = .{
         .raw = .fromNanoseconds(5 * std.time.ns_per_s),
@@ -7685,6 +7835,8 @@ fn runReadyWaiterAbortCase(alloc: Allocator, pgid: std.posix.pid_t, child: *std.
         }
     }
     try std.testing.expectEqual(true, eof_reached);
+    try goneCheck(bg_pid, fail_at);
+    bg_alive = false;
 }
 
 test "ProcessObserver.abort terminates remaining process group even when waiter is already ready" {
@@ -7705,7 +7857,9 @@ test "ProcessObserver.abort terminates remaining process group even when waiter 
     // Best-effort test cleanup: the process group may already be gone.
     errdefer _ = std.posix.kill(-pgid, std.posix.SIG.KILL) catch {};
 
-    try runReadyWaiterAbortCase(alloc, pgid, &child, false);
+    var cleanup_kills: u32 = 0;
+    try runReadyWaiterAbortCase(alloc, pgid, &child, .none, &cleanup_kills);
+    try std.testing.expectEqual(@as(u32, 0), cleanup_kills);
 }
 
 test "FXC-2260: ProcessObserver.abort test cleans up started observer on early error" {
@@ -7725,10 +7879,12 @@ test "FXC-2260: ProcessObserver.abort test cleans up started observer on early e
     // Best-effort test cleanup: the process group may already be gone.
     errdefer _ = std.posix.kill(-pgid, std.posix.SIG.KILL) catch {};
 
+    var cleanup_kills: u32 = 0;
     try std.testing.expectError(
         error.TestInjectedFailure,
-        runReadyWaiterAbortCase(alloc, pgid, &child, true),
+        runReadyWaiterAbortCase(alloc, pgid, &child, .before_abort, &cleanup_kills),
     );
+    try std.testing.expectEqual(@as(u32, 1), cleanup_kills);
     var group_alive = true;
     for (0..100) |_| {
         if (!remainingProcessGroupAlive(pgid)) {
@@ -7738,6 +7894,31 @@ test "FXC-2260: ProcessObserver.abort test cleans up started observer on early e
         io_mod.sleep(5 * std.time.ns_per_ms);
     }
     try std.testing.expectEqual(false, group_alive);
+}
+
+test "ProcessObserver.abort test kills the background child after a failed gone check, and not after a passed one" {
+    if (builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return;
+
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    var child = try std.process.spawn(io, .{
+        .argv = &.{ "/bin/sh", "-c", "sleep 30 >/dev/null & echo $!; exit 0" },
+        .stdin = .ignore,
+        .stdout = .pipe,
+        .stderr = .pipe,
+        .pgid = 0,
+    });
+    const pgid = child.id.?;
+    defer cleanupChild(&child);
+    // Best-effort test cleanup: the process group may already be gone.
+    errdefer _ = std.posix.kill(-pgid, std.posix.SIG.KILL) catch {};
+
+    var cleanup_kills: u32 = 0;
+    try std.testing.expectError(
+        error.TestInjectedFailure,
+        runReadyWaiterAbortCase(alloc, pgid, &child, .after_gone_check, &cleanup_kills),
+    );
+    try std.testing.expectEqual(@as(u32, 1), cleanup_kills);
 }
 
 test "refreshForegroundTargetTree prunes exited short-lived children while keeping root" {
@@ -7889,7 +8070,7 @@ test "refreshForegroundTargetTree adopts macOS grandchild without witness fd whe
     }
     const m_line = line_buf[0..line_len];
     try std.testing.expect(std.mem.startsWith(u8, m_line, "M "));
-    const middle_pid = try std.fmt.parseInt(std.posix.pid_t, m_line[2..], 10);
+    const middle_pid = try testing_pid.parse(m_line[2..]);
 
     try refreshForegroundTargetTree(&descendants, target.id.?);
     var saw_middle = false;
@@ -7911,7 +8092,7 @@ test "refreshForegroundTargetTree adopts macOS grandchild without witness fd whe
     }
     const g_line = line_buf[0..line_len];
     try std.testing.expect(std.mem.startsWith(u8, g_line, "G "));
-    const g_pid = try std.fmt.parseInt(std.posix.pid_t, g_line[2..], 10);
+    const g_pid = try testing_pid.parse(g_line[2..]);
     grandchild_pid = g_pid;
     line_len = 0;
     while (line_len < line_buf.len) {

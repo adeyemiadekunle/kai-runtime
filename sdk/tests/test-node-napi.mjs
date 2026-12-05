@@ -40,6 +40,7 @@ const scripts = [
   "test-agent-correlation.mjs",
   "test-agent-effort.mjs",
   "test-agent-fast.mjs",
+  "test-agent-ultrafast-options.mjs",
   "test-agent-prompt-cache.mjs",
   "test-agent-summary-signed-replay.mjs",
   "test-agent-images.mjs",

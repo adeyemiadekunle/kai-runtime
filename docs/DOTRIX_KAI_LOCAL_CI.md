@@ -247,3 +247,12 @@ This checkpoint integrates 992 more upstream commits. It combines upstream's str
 - Local macOS arm64: Zig build and formatting passed, as did 56 focused unit tests for CA handling, concurrent children, and saved session outcomes.
 - 11 TLS, eight ACP, and four project configuration and hook E2E tests passed against local fixtures.
 - Dotrix staging at `7b6c4f42` already recognizes the upstream ACP stop names `max_tokens`, `max_turn_requests`, and `refusal`; no change to the backend parser is required for these names. Verify the released artifact before changing the Dotrix cloud, native and SDK pins together.
+
+## Full Kai upstream sync: `0ad557780`
+
+The fifth merge integrates the remaining 2,664 upstream commits. All 6,552 are now in the fork's sync branch: the upstream CLI baseline is fx 0.0.19. The fork retains its publisher restrictions, targeted TLS trust, local workspace protections, subagent limits, and ACP background-shell metadata. Journal output-limit outcomes now write version 6 and continue to read earlier Kai version-5 outcomes. Checkpoints still use their own version 5. The merge adopts upstream's output-detachment lifecycle so ended turns do not receive stale shell callbacks.
+
+- Local macOS arm64: CLI and ReleaseSafe native SDK compiled; CLI version is 0.0.19.
+- 69 focused Zig tests, 11 loopback TLS checks, 11 ACP checks, four project-configuration and hook checks, and 123 static or mocked workflow tests passed.
+- The freshly built SDK passed the native-to-native journal integration and correlation suite, including old released fixtures and capped-answer replay. This is not Dotrix's two-artifact Postgres test.
+- Live provider cases were not run. Hosted Linux/macOS, Dotrix old-writer/new-reader integration, and OpenShell on the released binary remain separate gates.

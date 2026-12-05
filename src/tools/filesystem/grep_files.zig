@@ -1,12 +1,15 @@
 const std = @import("std");
+const fmt_rt = @import("../../core/shared/fmt_rt.zig");
 const build_options = @import("build_options");
 const glob_pattern = @import("../../core/workspace/glob_pattern.zig");
 const grep_search = @import("../../core/workspace/grep_search.zig");
 const tool_files = @import("../../core/workspace/tool_files.zig");
 const io_mod = @import("../../core/shared/io.zig");
+const testing_fifo = @import("../../core/shared/testing_fifo.zig");
 const mem_utils = @import("../../core/shared/mem_utils.zig");
 const model_context_encoding = @import("../../core/shared/model_context_encoding.zig");
 const pathing = @import("../../core/workspace/pathing.zig");
+const testing_allocator = @import("../../core/shared/testing_allocator.zig");
 const text_utils = @import("../../core/shared/text_utils.zig");
 const tool_dispatch = @import("../../core/tooling/tool_dispatch.zig");
 const tool_args = @import("../../core/tooling/tool_args.zig");
@@ -54,7 +57,7 @@ pub const Input = struct {
 
 /// Decodes grep_files JSON into an owned Input released by ToolInput.deinit.
 pub fn decode(ctx: tool_dispatch.DispatchContext, args_json: []const u8) tool_dispatch.DispatchError!tool_dispatch.DecodeResult {
-    var args: tool_args.ArgsDecoder = .{ .alloc = ctx.allocator, .tool = "grep_files" };
+    var args: tool_args.ArgsDecoder = .{ .alloc = ctx.allocator, .scratch = ctx.scratch_allocator, .tool = "grep_files" };
     var parsed = args.parse(args_json) catch |err| return .{ .failure = try args.takeFailure(err) };
     defer parsed.deinit();
     const object = parsed.value.object;
@@ -135,7 +138,7 @@ fn parseOptionalInteger(
 ) tool_dispatch.DispatchError!OptionalIntegerParse {
     const value = object.get(key) orelse return .missing;
     if (value != .integer or value.integer < min_value) {
-        return .{ .failure = try alloc.print("grep_files field \"{s}\" must be a {s} integer", .{ key, description }) };
+        return .{ .failure = try fmt_rt.allocPrint(alloc, "grep_files field \"{s}\" must be a {s} integer", .{ key, description }) };
     }
     return .{ .value = @intCast(value.integer) };
 }
@@ -231,14 +234,14 @@ fn callWithOps(ctx: tool_dispatch.DispatchContext, erased: tool_dispatch.ToolInp
         if (tool_result_errors.isFilesystemAccessDenied(err)) {
             return .{ .failure = try tool_result_errors.filesystemAccessDeniedJson(ctx.allocator, "grep_files", input.path, err) };
         }
-        return .{ .failure = try ctx.allocator.print("Unable to resolve grep search root: {f} ({s})", .{ model_context_encoding.scalar(input.path), @errorName(err) }) };
+        return tool_dispatch.failureWithScalar(ctx, "Unable to resolve grep search root: {f} ({s})", .{ model_context_encoding.scalar(input.path), @errorName(err) });
     };
 
     var include_pattern: ?glob_pattern.Pattern = null;
     if (input.include) |include| {
         include_pattern = glob_pattern.Pattern.compile(arena, include) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            error.PatternTooLong => return .{ .failure = try ctx.allocator.print("grep_files field \"include\" must be at most {d} bytes", .{glob_pattern.max_pattern_bytes}) },
+            error.PatternTooLong => return .{ .failure = try fmt_rt.allocPrint(ctx.allocator, "grep_files field \"include\" must be at most {d} bytes", .{glob_pattern.max_pattern_bytes}) },
         };
     }
 
@@ -246,7 +249,7 @@ fn callWithOps(ctx: tool_dispatch.DispatchContext, erased: tool_dispatch.ToolInp
         if (tool_result_errors.isFilesystemAccessDenied(err)) {
             return .{ .failure = try tool_result_errors.filesystemAccessDeniedJson(ctx.allocator, "grep_files", absolute_root, err) };
         }
-        return .{ .failure = try ctx.allocator.print("Unable to stat grep search root: {f} ({s})", .{ model_context_encoding.scalar(absolute_root), @errorName(err) }) };
+        return tool_dispatch.failureWithScalar(ctx, "Unable to stat grep search root: {f} ({s})", .{ model_context_encoding.scalar(absolute_root), @errorName(err) });
     };
 
     return switch (try searchGrepRoot(ctx, arena, input, absolute_root, root_stat, include_pattern, ops)) {
@@ -272,39 +275,39 @@ fn searchGrepRoot(
     return switch (root_stat.kind) {
         .directory => switch (input.mode) {
             .count => .{ .count = ops.count_directory(ctx.scratch_allocator, arena, ctx.workspace_root, absolute_root, input.pattern, input.case_insensitive, ctx.ignored_list_entries, include_pattern) catch |err| {
-                return searchFailure(ctx.allocator, absolute_root, "walk grep search root", err);
+                return searchFailure(ctx, absolute_root, "walk grep search root", err);
             } },
             .matches, .files_with_matches => .{ .matches = ops.collect_directory(ctx.scratch_allocator, arena, ctx.workspace_root, absolute_root, input.pattern, input.case_insensitive, ctx.ignored_list_entries, include_pattern) catch |err| {
-                return searchFailure(ctx.allocator, absolute_root, "walk grep search root", err);
+                return searchFailure(ctx, absolute_root, "walk grep search root", err);
             } },
         },
         .file => switch (input.mode) {
             .count => .{ .count = ops.count_file(arena, ctx.workspace_root, absolute_root, input.pattern, input.case_insensitive, include_pattern) catch |err| {
-                return searchFailure(ctx.allocator, absolute_root, "scan grep file root", err);
+                return searchFailure(ctx, absolute_root, "scan grep file root", err);
             } },
             .matches, .files_with_matches => .{ .matches = ops.collect_file(arena, ctx.workspace_root, absolute_root, input.pattern, input.case_insensitive, include_pattern) catch |err| {
-                return searchFailure(ctx.allocator, absolute_root, "scan grep file root", err);
+                return searchFailure(ctx, absolute_root, "scan grep file root", err);
             } },
         },
-        else => .{ .failure = try ctx.allocator.print("Not a regular file or directory: {f}", .{model_context_encoding.scalar(absolute_root)}) },
+        else => .{ .failure = (try tool_dispatch.failureWithScalar(ctx, "Not a regular file or directory: {f}", .{model_context_encoding.scalar(absolute_root)})).failure },
     };
 }
 
 fn searchFailure(
-    alloc: Allocator,
+    ctx: tool_dispatch.DispatchContext,
     absolute_root: []const u8,
     action: []const u8,
     err: anyerror,
 ) tool_dispatch.DispatchError!SearchOutcome {
     if (err == error.OutOfMemory) return error.OutOfMemory;
     if (tool_result_errors.isFilesystemAccessDenied(err)) {
-        return .{ .failure = try tool_result_errors.filesystemAccessDeniedJson(alloc, "grep_files", absolute_root, err) };
+        return .{ .failure = try tool_result_errors.filesystemAccessDeniedJson(ctx.allocator, "grep_files", absolute_root, err) };
     }
-    return .{ .failure = try alloc.print("Unable to {s}: {f} ({s})", .{ action, model_context_encoding.scalar(absolute_root), @errorName(err) }) };
+    return .{ .failure = (try tool_dispatch.failureWithScalar(ctx, "Unable to {s}: {f} ({s})", .{ action, model_context_encoding.scalar(absolute_root), @errorName(err) })).failure };
 }
 
 fn statRoot(absolute_root: []const u8) anyerror!std.Io.File.Stat {
-    return std.Io.Dir.cwd().statFile(io_mod.getIo(), absolute_root, .{});
+    return io_mod.statFile(std.Io.Dir.cwd(), absolute_root, .{});
 }
 
 fn formatMatches(
@@ -348,7 +351,7 @@ fn formatMatches(
     }
 
     if (end < matches.len) {
-        out.writer.print("... more matches available; use offset {d} to continue\n", .{end}) catch return error.OutOfMemory;
+        fmt_rt.print(&out.writer, "... more matches available; use offset {d} to continue\n", .{end}) catch return error.OutOfMemory;
     }
     try writeGrepResultNotes(&out.writer, result);
 
@@ -451,14 +454,14 @@ fn formatFilesWithMatches(
     offset: usize,
     max_list_entries: usize,
 ) tool_dispatch.DispatchError![]u8 {
-    var seen = std.StringHashMap(void).init(arena);
-    defer seen.deinit();
+    var seen: std.array_hash_map.String(void) = .empty;
+    defer seen.deinit(arena);
     var files: std.ArrayList([]const u8) = .empty;
     defer files.deinit(arena);
 
     for (result.matches) |match| {
         if (seen.contains(match.absolute_path)) continue;
-        try seen.put(match.absolute_path, {});
+        try seen.put(arena, match.absolute_path, {});
         const display_path = displayPath(arena, workspace_root, match.absolute_path) catch |err| fallback: {
             if (err == error.OutOfMemory) return error.OutOfMemory;
             break :fallback match.absolute_path;
@@ -489,7 +492,7 @@ fn formatFilesWithMatches(
         }
     }
     if (end < files.items.len) {
-        out.writer.print("... more files available; use offset {d} to continue\n", .{end}) catch return error.OutOfMemory;
+        fmt_rt.print(&out.writer, "... more files available; use offset {d} to continue\n", .{end}) catch return error.OutOfMemory;
     }
     try writeGrepResultNotes(&out.writer, result);
 
@@ -502,7 +505,7 @@ fn writeGrepResultNotes(
 ) error{OutOfMemory}!void {
     if (result.truncated_reason) |reason| {
         switch (reason) {
-            .collection_cap => writer.print("... match collection cap reached at {d} matches before all candidate files were scanned\n", .{grep_search.collection_cap}) catch return error.OutOfMemory,
+            .collection_cap => fmt_rt.print(writer, "... match collection cap reached at {d} matches before all candidate files were scanned\n", .{grep_search.collection_cap}) catch return error.OutOfMemory,
         }
     }
     try candidateCompleteness(result).writeNotes(writer);
@@ -632,23 +635,23 @@ fn grepArgsJson(
     defer out.deinit();
 
     try out.writer.writeAll("{\"pattern\":");
-    try std.json.Stringify.value(pattern, .{}, &out.writer);
+    try text_utils.writeJsonCompact(pattern, &out.writer);
     if (maybe_path) |path| {
         try out.writer.writeAll(",\"path\":");
-        try std.json.Stringify.value(path, .{}, &out.writer);
+        try text_utils.writeJsonCompact(path, &out.writer);
     }
     if (maybe_include) |include| {
         try out.writer.writeAll(",\"include\":");
-        try std.json.Stringify.value(include, .{}, &out.writer);
+        try text_utils.writeJsonCompact(include, &out.writer);
     }
     if (case_insensitive) |value| {
         try out.writer.print(",\"case_insensitive\":{}", .{value});
     }
     if (head_limit) |value| {
-        try out.writer.print(",\"head_limit\":{d}", .{value});
+        try fmt_rt.print(&out.writer, ",\"head_limit\":{d}", .{value});
     }
     if (offset) |value| {
-        try out.writer.print(",\"offset\":{d}", .{value});
+        try fmt_rt.print(&out.writer, ",\"offset\":{d}", .{value});
     }
     try out.writer.writeByte('}');
     return try out.toOwnedSlice();
@@ -682,6 +685,18 @@ fn dispatchGrepFilesRaw(alloc: Allocator, workspace_root: []const u8, args_json:
         .name = "grep_files",
         .arguments_json = args_json,
     });
+}
+
+test "grep_files decode parses its arguments in the scratch allocator and leaves only the input in the turn" {
+    const arguments = "{\"pattern\":\"needle\",\"pad\":[" ++ text_utils.repeat("1,", 16 * 1024) ++ "0]}";
+    var turn: testing_allocator.TurnArena = .init();
+    defer turn.deinit();
+    const input = switch (try decode(.{ .allocator = turn.allocator(), .scratch_allocator = std.testing.allocator }, arguments)) {
+        .input => |value| value.as(Input),
+        .failure => return error.TestUnexpectedResult,
+    };
+    try std.testing.expectEqualStrings("needle", input.pattern);
+    try std.testing.expect(turn.requested_bytes < 4096);
 }
 
 test "grep_files keeps only its result in the turn's allocator" {
@@ -849,41 +864,6 @@ test "grep_files clips a long match line at a whole UTF-8 character" {
     try std.testing.expect(std.mem.find(u8, result.body, "\\x") == null);
 }
 
-/// Opens a FIFO for writing once a bound has passed, so a read that waits on
-/// it cannot hang the test. The writer opens without waiting, so it succeeds
-/// only when a reader is already blocked. `fired` reports that the read did
-/// not return within the bound.
-const FifoWriterGuard = struct {
-    const bound_ms = 2000;
-
-    done: std.Io.Event = .unset,
-    fired: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
-    thread: std.Thread = undefined,
-
-    fn start(self: *FifoWriterGuard, fifo: [*:0]const u8) !void {
-        self.thread = try std.Thread.spawn(.{}, run, .{ self, fifo });
-    }
-
-    fn finish(self: *FifoWriterGuard) void {
-        self.done.set(io_mod.getIo());
-        self.thread.join();
-    }
-
-    fn run(self: *FifoWriterGuard, fifo: [*:0]const u8) void {
-        self.done.waitTimeout(io_mod.getIo(), .{ .duration = .{
-            .clock = .awake,
-            .raw = .fromMilliseconds(bound_ms),
-        } }) catch |err| switch (err) {
-            error.Timeout => {
-                self.fired.store(true, .seq_cst);
-                const fd = std.c.open(fifo, .{ .ACCMODE = .WRONLY, .NONBLOCK = true }, @as(c_uint, 0));
-                if (fd >= 0) _ = std.c.close(fd);
-            },
-            else => {},
-        };
-    }
-};
-
 test "FXC-2428: context read of a match swapped for a FIFO returns no context without hanging" {
     const builtin = @import("builtin");
     if (comptime builtin.os.tag == .windows or builtin.os.tag == .wasi) return error.SkipZigTest;
@@ -896,12 +876,9 @@ test "FXC-2428: context read of a match swapped for a FIFO returns no context wi
     const path_z = try alloc.allocSentinel(u8, path.len, 0);
     defer alloc.free(path_z);
     @memcpy(path_z, path);
-    const fifo_c = struct {
-        extern "c" fn mkfifo(path: [*:0]const u8, mode: std.c.mode_t) c_int;
-    };
-    try std.testing.expectEqual(@as(c_int, 0), fifo_c.mkfifo(path_z.ptr, 0o600));
+    try testing_fifo.makeFifo(path_z.ptr);
 
-    var guard: FifoWriterGuard = .{};
+    var guard: testing_fifo.WriterGuard = .{};
     try guard.start(path_z.ptr);
     defer guard.finish();
 
@@ -909,6 +886,61 @@ test "FXC-2428: context read of a match swapped for a FIFO returns no context wi
     defer arena_state.deinit();
     const content = try readContextContent(arena_state.allocator(), path);
     if (guard.fired.load(.seq_cst)) return error.FifoOpenBlocked;
+    try std.testing.expect(content == null);
+}
+
+test "FXC-2533: context_lines shows the lines around a match in a workspace symlink to a regular file" {
+    const builtin = @import("builtin");
+    if (comptime builtin.os.tag == .windows or builtin.os.tag == .wasi) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const workspace = try workspaceRoot(alloc, tmp);
+    defer alloc.free(workspace);
+    const target = try writeTempFile(alloc, &tmp, "target.txt", "one\nneedle here\nthree\n");
+    defer alloc.free(target);
+    try tmp.dir.symLink(std.testing.io, "target.txt", "link.txt", .{ .is_directory = false });
+
+    var result = try dispatchGrepFilesRaw(alloc, workspace, "{\"pattern\":\"needle\",\"path\":\".\",\"include\":\"link.txt\",\"context_lines\":1}");
+    defer result.deinit(alloc);
+
+    try std.testing.expectEqual(.success, result.status);
+    try std.testing.expectEqualStrings(
+        "[grep] 1 matches for needle\n" ++
+            "   link.txt:1- one\n" ++
+            " - link.txt:2: needle here\n" ++
+            "   link.txt:3- three\n",
+        result.body,
+    );
+}
+
+test "FXC-2533: a symlink to a FIFO gives no context lines and does not hang" {
+    const builtin = @import("builtin");
+    if (comptime builtin.os.tag == .windows or builtin.os.tag == .wasi) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const workspace = try workspaceRoot(alloc, tmp);
+    defer alloc.free(workspace);
+    const fifo = try std.Io.Dir.path.joinZ(alloc, &.{ workspace, "pipe" });
+    defer alloc.free(fifo);
+    try testing_fifo.makeFifo(fifo.ptr);
+    try tmp.dir.symLink(std.testing.io, "pipe", "trap.txt", .{ .is_directory = false });
+    const link = try std.Io.Dir.path.join(alloc, &.{ workspace, "trap.txt" });
+    defer alloc.free(link);
+
+    var guard: testing_fifo.WriterGuard = .{};
+    try guard.start(fifo.ptr);
+    defer guard.finish();
+
+    var result = try dispatchGrepFilesRaw(alloc, workspace, "{\"pattern\":\"needle\",\"path\":\".\",\"include\":\"trap.txt\",\"context_lines\":1}");
+    defer result.deinit(alloc);
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const content = try readContextContent(arena_state.allocator(), link);
+    if (guard.fired.load(.seq_cst)) return error.FifoOpenBlocked;
+
+    try std.testing.expectEqualStrings("[grep] no matches for needle\n", result.body);
     try std.testing.expect(content == null);
 }
 
@@ -1842,4 +1874,33 @@ test "grep_files classifiers are read-only and reversible" {
 
     try std.testing.expect(readsOnly(erased));
     try std.testing.expect(!isIrreversible(erased));
+}
+
+test "statRoot returns NotDir when parent or ancestor is a regular file" {
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "dir");
+    try tmp.dir.writeFile(io, .{ .sub_path = "dir/plain.txt", .data = "ok" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "blocker", .data = "x" });
+
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+
+    const missing = try std.Io.Dir.path.join(alloc, &.{ root, "missing", "plain.txt" });
+    defer alloc.free(missing);
+    try std.testing.expectError(error.FileNotFound, statRoot(missing));
+
+    const present = try std.Io.Dir.path.join(alloc, &.{ root, "dir", "plain.txt" });
+    defer alloc.free(present);
+    try std.testing.expectEqual(std.Io.File.Kind.file, (try statRoot(present)).kind);
+
+    const parent_blocked = try std.Io.Dir.path.join(alloc, &.{ root, "blocker", "plain.txt" });
+    defer alloc.free(parent_blocked);
+    try std.testing.expectError(error.NotDir, statRoot(parent_blocked));
+
+    const ancestor_blocked = try std.Io.Dir.path.join(alloc, &.{ root, "blocker", "sub", "plain.txt" });
+    defer alloc.free(ancestor_blocked);
+    try std.testing.expectError(error.NotDir, statRoot(ancestor_blocked));
 }

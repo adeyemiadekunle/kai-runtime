@@ -1,11 +1,14 @@
 from __future__ import annotations
 
+import contextlib
 import dataclasses
+import io
 import json
 import os
 import pathlib
 import tempfile
 import types
+import time
 import unittest
 from unittest import mock
 
@@ -168,6 +171,77 @@ class PgsoPipelineTests(unittest.TestCase):
         with self.assertRaises(PgsoError):
             validate_temporal_link_map(link_map, self.root / "other.o", ("_alpha",))
 
+    def test_link_map_accepts_apple_ld_deduplicated_ordered_symbols(self) -> None:
+        obj = self.paths.profile_use_object
+        # Local folded symbol (l_dup_b at rank 1) promotes surviving atom (l_dup_a at rank 3)
+        # ahead of l_mid (rank 2); Apple ld emits a 0-byte [0] alias and marks [1] <<dead>>.
+        promoted_map = (
+            f"# Object files:\n[  0] linker synthesized\n[  1] {obj}\n"
+            "# Sections:\n0x1000 0x48 __TEXT __text\n"
+            "# Symbols:\n"
+            "0x1000 0x20 [  1] _main\n"
+            "0x1020 0x18 [  1] l_dup_a\n"
+            "0x1020 0x00 [  0] l_dup_b\n"
+            "0x1038 0x10 [  1] l_mid\n"
+            "# Dead Stripped Symbols:\n"
+            "<<dead>> 0x18 [  1] l_dup_b\n"
+        )
+        self.assertEqual(
+            {"ordered_sections": 3, "ordered_bytes": 0x48, "linker_removed_symbols": ["l_dup_b"]},
+            validate_temporal_link_map(promoted_map, obj, ("_main", "l_dup_b", "l_mid", "l_dup_a")),
+        )
+        # Folded ordered symbol merged into an unordered surviving atom stays removed.
+        self.assertEqual(
+            {"ordered_sections": 2, "ordered_bytes": 0x30, "linker_removed_symbols": ["l_dup_b"]},
+            validate_temporal_link_map(promoted_map, obj, ("_main", "l_dup_b", "l_mid")),
+        )
+        # Folded earlier global symbol whose surviving later symbol stayed at its own rank.
+        unpromoted_map = (
+            f"# Object files:\n[  0] linker synthesized\n[  1] {obj}\n"
+            "# Sections:\n0x1000 0x48 __TEXT __text\n"
+            "# Symbols:\n"
+            "0x1000 0x20 [  1] _main\n"
+            "0x1020 0x10 [  1] _mid\n"
+            "0x1030 0x18 [  1] _dup_a\n"
+            "0x1030 0x00 [  0] _dup_b\n"
+            "# Dead Stripped Symbols:\n"
+            "<<dead>> 0x18 [  1] _dup_b\n"
+        )
+        self.assertEqual(
+            {"ordered_sections": 3, "ordered_bytes": 0x48, "linker_removed_symbols": ["_dup_b"]},
+            validate_temporal_link_map(unpromoted_map, obj, ("_main", "_dup_b", "_mid", "_dup_a")),
+        )
+        # Genuine misordering of non-folded symbols is still rejected.
+        with self.assertRaises(PgsoError):
+            validate_temporal_link_map(promoted_map, obj, ("_main", "l_mid", "l_dup_a"))
+        # A [0] alias without a matching [1] <<dead>> record is not accepted as folded.
+        stray_alias_map = promoted_map.split("# Dead Stripped Symbols:\n", 1)[0]
+        with self.assertRaises(PgsoError):
+            validate_temporal_link_map(stray_alias_map, obj, ("_main", "l_dup_b", "l_mid", "l_dup_a"))
+
+    def test_link_map_and_minos_fields_stay_on_their_line(self) -> None:
+        obj = self.paths.profile_use_object
+        good = (
+            f"# Object files:\n[ 1] {obj}\n# Sections:\n0x1000 0x8 __TEXT __text\n"
+            "# Symbols:\n0x1000 0x8 [ 1] _alpha\n"
+        )
+        self.assertEqual(1, validate_temporal_link_map(good, obj, ("_alpha",))["ordered_sections"])
+        for invalid in (
+            good.replace("0x1000 0x8 __TEXT __text\n", "0x1000\n0x8\n__TEXT\n__text\n"),
+            good.replace(f"[ 1] {obj}\n", f"[\n 1] {obj}\n"),
+        ):
+            with self.subTest(invalid=invalid), self.assertRaises(PgsoError):
+                validate_temporal_link_map(invalid, obj, ("_alpha",))
+        self.assertEqual("26.0", macos._parse_minos("      minos 26.0\n"))
+        # minos and its version fill one whole line, so a path or a longer
+        # value that holds them does not count.
+        self.assertEqual("15.0", macos._parse_minos("  name /tmp/minos 1.2/libfoo.dylib (offset 24)\n      minos 15.0\n"))
+        for invalid in ("      minos 13.0_bad\n", "      minos 13.0 x\n", "  name /tmp/minos 1.2/lib.dylib\n"):
+            with self.subTest(invalid=invalid), self.assertRaises(PgsoError):
+                macos._parse_minos(invalid)
+        with self.assertRaises(PgsoError):
+            macos._parse_minos("      minos\n 26.0\n")
+
     def test_apple_ld_system_stub_drops_only_arm64e_x1_targets(self) -> None:
         stub = (
             "--- !tapi-tbd\n"
@@ -215,12 +289,13 @@ class PgsoPipelineTests(unittest.TestCase):
         self.assertIn(str(self.paths.logs / "candidate-order.txt"), command)
         for flag in (
             "-order_file",
-            "-no_deduplicate",
+            "-deduplicate",
             "-no_function_starts",
             "-no_compact_unwind",
             "-map",
         ):
             self.assertIn(flag, command)
+        self.assertNotIn("-no_deduplicate", command)
         original = candidate_link_argv(self.toolchain, self.paths)
         probe = candidate_runtime_probe_argv(self.toolchain, self.paths)
         self.assertEqual(original, tuple(arg for arg in probe if arg != "-###"))
@@ -777,7 +852,7 @@ print('{{}}')""",
         self.assertEqual(("-passes=iroutliner",), IR_OUTLINER_FLAGS)
         self.assertEqual(
             (
-                "-passes=internalize,constmerge,globaldce,mergefunc,verify",
+                "-passes=internalize,globalopt,ipsccp,deadargelim,constmerge,globaldce,mergefunc,verify",
             ),
             OUTLINE_CLEANUP_FLAGS,
         )
@@ -877,7 +952,7 @@ print('{{}}')""",
         self.assertEqual(
             (
                 str(self.toolchain.opt),
-                "-passes=internalize,constmerge,globaldce,mergefunc,verify",
+                "-passes=internalize,globalopt,ipsccp,deadargelim,constmerge,globaldce,mergefunc,verify",
                 "-internalize-public-api-list=main,_mh_execute_header",
                 str(self.paths.outlined_bitcode),
                 "-o",
@@ -1504,6 +1579,44 @@ print('{{}}')""",
         self.assertEqual(str(probe), opt_line.split()[-1])
         self.assertFalse(self.paths.profile_use_base_bitcode.exists())
 
+    def test_startup_exemption_rejects_non_object_attributes_json(self) -> None:
+        profdata = self.write_executable(
+            "bad-attr-profdata",
+            """import pathlib,sys
+args = sys.argv[1:]
+output = pathlib.Path(args[args.index('-o') + 1])
+if args[0] == 'show':
+    output.write_text('  fx;startup.cold:\\n    Hash: 0x1\\n    Counters: 1\\n    Block counts: [1]\\n')
+else:
+    output.write_bytes(b'merged')""",
+        )
+        opt = self.write_executable(
+            "bad-attr-opt",
+            """import pathlib,sys
+pathlib.Path(sys.argv[sys.argv.index('-o') + 1]).write_bytes(b'BC\\xc0\\xdeprobe')""",
+        )
+        for payload in ("null", "[]", "42"):
+            with self.subTest(payload=payload):
+                ir_size = self.write_executable(
+                    f"bad-attr-ir-size-{payload.strip('[]') or 'list'}",
+                    f"""import pathlib,sys
+pathlib.Path(sys.argv[-1]).write_text({payload!r})
+print('{{}}')""",
+                )
+                paths = PipelinePaths.create(self.root / f"run-bad-attr-{payload.strip('[]') or 'list'}")
+                toolchain = dataclasses.replace(self.toolchain, llvm_profdata=profdata, opt=opt, ir_size=ir_size)
+                paths.bitcode.write_bytes(b"same bitcode")
+                paths.merged_profile.write_bytes(b"production profile")
+                paths.startup_profiles.mkdir(parents=True)
+                (paths.startup_profiles / "direct-help.profdata").write_bytes(b"startup")
+                with self.assertRaisesRegex(PgsoError, "non-object JSON"):
+                    exempt_cold_startup_functions(
+                        toolchain,
+                        paths,
+                        sha256_file(paths.bitcode),
+                        ("direct-help",),
+                    )
+
     def test_startup_exemption_fails_when_a_startup_profile_is_missing(self) -> None:
         self.paths.bitcode.write_bytes(b"same bitcode")
         self.paths.merged_profile.write_bytes(b"production profile")
@@ -1567,7 +1680,7 @@ print('_main T ---------------- 0')""",
         )
 
         lines = actions.read_text().splitlines()
-        self.assertEqual(16, len(lines))
+        self.assertEqual(17, len(lines))
         self.assertTrue(lines[0].startswith("opt "))
         marked = self.paths.profile_use_base_bitcode.with_name(
             self.paths.profile_use_base_bitcode.name + ".no-outline.bc"
@@ -1596,7 +1709,7 @@ print('_main T ---------------- 0')""",
         self.assertEqual(self.paths.profile_use_bitcode, result)
         self.assertEqual(b"bitcode", result.read_bytes())
         lines = actions.read_text().splitlines()
-        self.assertEqual(15, len(lines))
+        self.assertEqual(16, len(lines))
         self.assertIn("-passes=function(sroa,instcombine<no-verify-fixpoint>,loop-unroll-full,instcombine<no-verify-fixpoint>,simplifycfg),default<O2>,mergefunc", lines[0])
         self.assertNotIn("iroutliner", lines[0])
         self.assertEqual("nm", lines[1])
@@ -1616,17 +1729,21 @@ print('_main T ---------------- 0')""",
         self.assertTrue((self.paths.logs / "check-outlined-profile-use.json").is_file())
         rounds = json.loads((self.paths.logs / "outline-rounds-profile-use.json").read_text())
         self.assertEqual({"excluded": [], "rounds": [{"dropped_outputs": [], "excluded": [], "outlined_functions": 0, "round": 1}]}, rounds)
-        self.assertIn("-passes=internalize,constmerge,globaldce,mergefunc,verify", lines[8])
+        self.assertIn(
+            "-passes=internalize,globalopt,ipsccp,deadargelim,constmerge,globaldce,mergefunc,verify",
+            lines[8],
+        )
         self.assertIn(f"{outlined} -o {self.paths.profile_use_bitcode}", lines[8])
         self.assertTrue(lines[9].startswith("ir_size --libllvm "))
         self.assertIn(f"sparse-constants {self.paths.profile_use_bitcode} ", lines[9])
         self.assertIn("overlay-constants ", lines[10])
         self.assertIn("zero-fill-globals ", lines[11])
         self.assertIn("compact-error-names ", lines[12])
-        self.assertIn("-passes=globaldce,verify", lines[13])
-        self.assertTrue(lines[13].endswith(f"-o {self.paths.profile_use_bitcode}"))
-        self.assertEqual("nm", lines[14])
-        for suffix in (".sparse", ".overlaid", ".zero-filled", ".compacted"):
+        self.assertIn("cold-memops ", lines[13])
+        self.assertIn("-passes=globaldce,verify", lines[14])
+        self.assertTrue(lines[14].endswith(f"-o {self.paths.profile_use_bitcode}"))
+        self.assertEqual("nm", lines[15])
+        for suffix in (".sparse", ".overlaid", ".zero-filled", ".compacted", ".memops"):
             self.assertFalse(
                 self.paths.profile_use_bitcode.with_name(
                     self.paths.profile_use_bitcode.name + suffix
@@ -1653,6 +1770,122 @@ sys.stderr.write('optimizer warning')""",
                 self.paths,
                 sha256_file(self.paths.bitcode),
             )
+
+    def test_profile_use_fails_when_compact_error_names_skips_unexpectedly(self) -> None:
+        actions = self.root / "skip-actions"
+        ir_size = self.write_executable(
+            "skip-ir-size",
+            """import json,pathlib,sys
+if 'dropped-outputs' in sys.argv:
+    print('{"callers": [], "instances": [], "outlined_functions": 0}')
+    sys.exit(0)
+if 'check-outlined' in sys.argv:
+    print('{}')
+    sys.exit(0)
+pathlib.Path(sys.argv[-1]).write_bytes(b'BC\\xc0\\xdestaged')
+if 'compact-error-names' in sys.argv:
+    print(json.dumps({
+        "pass": "compact-error-names",
+        "skipped": "error name table used other than by indexing it",
+        "function": "demo.fn",
+        "user_kind": "constant_expr(gep)",
+    }))
+else:
+    print('{}')""",
+        )
+        toolchain = dataclasses.replace(self.profile_use_toolchain(actions), ir_size=ir_size)
+        self.paths.bitcode.write_bytes(b"same bitcode")
+        self.paths.merged_profile.write_bytes(b"profile")
+
+        with self.assertRaisesRegex(
+            PgsoError,
+            r"compact-error-names skipped: error name table used other than by indexing it \(in demo\.fn, user=constant_expr\(gep\)\)",
+        ):
+            apply_profile(
+                toolchain,
+                self.paths,
+                sha256_file(self.paths.bitcode),
+            )
+
+    def test_profile_use_warns_and_continues_when_non_fx_size_pass_skips(self) -> None:
+        actions = self.root / "non-fx-skip-actions"
+        ir_size = self.write_executable(
+            "non-fx-skip-ir-size",
+            """import json,pathlib,sys
+if 'dropped-outputs' in sys.argv:
+    print('{"callers": [], "instances": [], "outlined_functions": 0}')
+    sys.exit(0)
+if 'check-outlined' in sys.argv:
+    print('{}')
+    sys.exit(0)
+pathlib.Path(sys.argv[-1]).write_bytes(b'BC\\xc0\\xdestaged')
+if 'compact-error-names' in sys.argv:
+    print(json.dumps({
+        "pass": "compact-error-names",
+        "skipped": "error name table used other than by indexing it",
+        "function": "demo.test_fn",
+        "user_kind": "constant_expr(gep)",
+    }))
+else:
+    print('{}')""",
+        )
+        paths = PipelinePaths.create(self.root / "run-unit-tests", selector="unit_tests")
+        toolchain = dataclasses.replace(self.profile_use_toolchain(actions), ir_size=ir_size)
+        paths.bitcode.write_bytes(b"same bitcode")
+        paths.merged_profile.write_bytes(b"profile")
+
+        captured = io.StringIO()
+        with contextlib.redirect_stdout(captured):
+            result = apply_profile(
+                toolchain,
+                paths,
+                sha256_file(paths.bitcode),
+            )
+
+        self.assertEqual(paths.profile_use_bitcode, result)
+        output = captured.getvalue()
+        self.assertIn(
+            "[pgso] warning: unit_tests: compact-error-names skipped: "
+            "error name table used other than by indexing it (in demo.test_fn, user=constant_expr(gep))",
+            output,
+        )
+        logged = json.loads((paths.logs / "compact-error-names.json").read_text())
+        self.assertIn("error name table used other than by indexing it", logged["stdout"])
+
+    def test_check_size_pass_not_skipped_rejects_non_object_json(self) -> None:
+        from scripts.pgso.pipeline import _check_size_pass_not_skipped
+
+        for payload in ("null", "[]", "42", '"ok"'):
+            with self.subTest(payload=payload):
+                with self.assertRaisesRegex(PgsoError, "non-object JSON summary"):
+                    _check_size_pass_not_skipped("compact-error-names", payload, selector="fx")
+
+    def test_profile_use_allows_compact_error_names_skip_when_no_table(self) -> None:
+        actions = self.root / "notable-actions"
+        ir_size = self.write_executable(
+            "notable-ir-size",
+            """import json,pathlib,sys
+if 'dropped-outputs' in sys.argv:
+    print('{"callers": [], "instances": [], "outlined_functions": 0}')
+    sys.exit(0)
+if 'check-outlined' in sys.argv:
+    print('{}')
+    sys.exit(0)
+pathlib.Path(sys.argv[-1]).write_bytes(b'BC\\xc0\\xdestaged')
+if 'compact-error-names' in sys.argv:
+    print(json.dumps({"pass": "compact-error-names", "skipped": "no error name table"}))
+else:
+    print('{}')""",
+        )
+        toolchain = dataclasses.replace(self.profile_use_toolchain(actions), ir_size=ir_size)
+        self.paths.bitcode.write_bytes(b"same bitcode")
+        self.paths.merged_profile.write_bytes(b"profile")
+
+        apply_profile(
+            toolchain,
+            self.paths,
+            sha256_file(self.paths.bitcode),
+        )
 
     def test_compiler_runtime_probe_requires_one_absolute_archive(self) -> None:
         archive = self.root / "libcompiler_rt.a"
@@ -1721,6 +1954,25 @@ sys.stderr.write('optimizer warning')""",
                 with self.assertRaisesRegex(PgsoError, "ReleaseSafe evidence missing"):
                     verify_release_safe_ir(ir)
 
+    def test_release_safe_ir_accepts_static_panic_messages(self) -> None:
+        markers = [
+            "@llvm.uadd.with.overflow.i64",
+            "integer overflow",
+            '@0 = private constant [20 x i8] c"index out of bounds\\00"',
+            '@1 = private constant [24 x i8] c"attempt to unwrap error\\00"',
+            "attempt to use null value",
+            "reached unreachable code",
+        ]
+        ir = self.root / "candidate.ll"
+        ir.write_text("\n".join(markers))
+        verify_release_safe_ir(ir)
+
+        # A longer message that only starts with the same words is not the panic.
+        markers[2] = '@0 = private constant [26 x i8] c"index out of bounds today\\00"'
+        ir.write_text("\n".join(markers))
+        with self.assertRaisesRegex(PgsoError, "ReleaseSafe evidence missing: bounds panic"):
+            verify_release_safe_ir(ir)
+
     def test_instrumented_profile_sections_require_16_kib_alignment(self) -> None:
         good = "\n".join(
             f"sectname {name}\nsegname __DATA\nalign 2^14 (16384)"
@@ -1730,6 +1982,20 @@ sys.stderr.write('optimizer warning')""",
 
         with self.assertRaisesRegex(PgsoError, "profile section alignment"):
             validate_profile_section_alignment(good.replace("2^14", "2^3", 1))
+        # otool -l indents each field under its "Section" line.
+        validate_profile_section_alignment("\n".join(
+            f"Section\n  sectname {name}\n   segname __DATA\n     align 2^14 (16384)\n    reloff 0"
+            for name in ("__llvm_prf_cnts", "__llvm_prf_data", "__llvm_prf_bits")
+        ))
+        # A field and its value stay on one line, and a name matches whole.
+        for invalid in (
+            good.replace("sectname __llvm_prf_cnts", "sectname\n__llvm_prf_cnts"),
+            good.replace("align 2^14 (16384)", "align\n2^14 (16384)", 1),
+            good.replace("align 2^14 (16384)", "align 2^14\n(16384)", 1),
+            good.replace("sectname __llvm_prf_cnts", "sectname __llvm_prf_cnts_x"),
+        ):
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(PgsoError, "profile section alignment"):
+                validate_profile_section_alignment(invalid)
 
     def good_candidate_metadata(self) -> CandidateMetadata:
         return CandidateMetadata(
@@ -1762,6 +2028,49 @@ sys.stderr.write('optimizer warning')""",
         ):
             with self.subTest(invalid=invalid), self.assertRaises(PgsoError):
                 parse_macos_link_contract(invalid)
+
+    def test_link_contract_fields_stay_on_their_line(self) -> None:
+        commands = self.good_candidate_metadata().load_commands
+        for invalid in (
+            commands.replace("platform 1", "platform\n1"),
+            commands.replace("sdk 26.4\n", "sdk\n26.4\n"),
+            commands.replace("stacksize 16777216", "stacksize\n 16777216"),
+        ):
+            with self.subTest(invalid=invalid), self.assertRaises(PgsoError):
+                parse_macos_link_contract(invalid)
+
+    def test_link_contract_reading_is_linear_on_blank_lines(self) -> None:
+        # An indent that may cross lines retries every later blank line from
+        # each line start, which is quadratic: seconds at this size.
+        commands = self.good_candidate_metadata().load_commands + " \n" * 40_000
+        start = time.perf_counter()
+        self.assertEqual(self.good_link_contract(), parse_macos_link_contract(commands))
+        elapsed = time.perf_counter() - start
+        self.assertLess(elapsed, 2.0, f"took {elapsed:.2f} s")
+
+    def zig_env_sdk(self, output: str) -> tuple[pathlib.Path, str]:
+        with mock.patch.object(macos, "_capture", return_value=output):
+            return macos._zig_darwin_sdk(pathlib.Path("zig"))
+
+    def zig_lib_dir(self) -> pathlib.Path:
+        lib_dir = self.root / "zig-lib"
+        sdk = lib_dir / "libc" / "darwin"
+        sdk.mkdir(parents=True)
+        (sdk / "libSystem.tbd").write_text("stub\n", encoding="utf-8")
+        (sdk / "SDKSettings.json").write_text('{"Version": "15.5"}', encoding="utf-8")
+        return lib_dir
+
+    def test_zig_lib_dir_is_read_from_its_own_line(self) -> None:
+        lib_dir = self.zig_lib_dir()
+        line = f"    .lib_dir = {json.dumps(str(lib_dir))},\n"
+        self.assertEqual((lib_dir.resolve() / "libc" / "darwin", "15.5"), self.zig_env_sdk(".{\n" + line + "}\n"))
+        start = time.perf_counter()
+        self.assertEqual("15.5", self.zig_env_sdk(" \n" * 40_000 + "}\n" + line)[1])
+        elapsed = time.perf_counter() - start
+        self.assertLess(elapsed, 2.0, f"took {elapsed:.2f} s")
+        # A quoted path never runs past its line.
+        with self.assertRaisesRegex(PgsoError, "one lib_dir"):
+            self.zig_env_sdk('    .lib_dir = "/a\n/b",\n')
 
     def test_candidate_metadata_rejects_library_version_drift(self) -> None:
         metadata = self.good_candidate_metadata()
@@ -1800,6 +2109,67 @@ sys.stderr.write('optimizer warning')""",
                 expected_contract=self.good_link_contract(),
             )
 
+    def test_architecture_is_read_from_the_mach_header_row(self) -> None:
+        def header(path: str, cputype: str) -> str:
+            return (
+                f"{path}:\nMach header\n"
+                "      magic  cputype cpusubtype  caps    filetype ncmds sizeofcmds      flags\n"
+                f"MH_MAGIC_64   {cputype}        ALL  0x00     EXECUTE    15        728   NOUNDEFS DYLDLINK TWOLEVEL PIE\n"
+            )
+        self.assertEqual("arm64", macos._parse_architecture(header("/tmp/fx", "ARM64")))
+        # The binary's own path on the first line does not count.
+        self.assertEqual("x86_64", macos._parse_architecture(header("/tmp/macos-arm64/candidate", "X86_64")))
+        for invalid in (
+            header("/tmp/fx", "ARM64_32"),
+            # The candidate is 64-bit, so a 32-bit header row does not count.
+            header("/tmp/fx", "ARM64").replace("MH_MAGIC_64", "MH_MAGIC   "),
+            "/tmp/arm64/fx:\nMach header\n",
+            # A universal binary has a header row for each architecture.
+            header("/tmp/fx (architecture x86_64)", "X86_64") + header("/tmp/fx (architecture arm64)", "ARM64"),
+        ):
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(PgsoError, "architecture"):
+                macos._parse_architecture(invalid)
+
+    def test_a_profile_section_is_found_by_its_sectname_line(self) -> None:
+        metadata = self.good_candidate_metadata()
+        # A path that holds __llvm_prf_ is not a section.
+        validate_candidate_metadata(
+            dataclasses.replace(metadata, load_commands=metadata.load_commands + "Load command 3\ncmd LC_RPATH\npath /tmp/__llvm_prf_x (offset 12)\n"),
+            expected_minos="13.0", expected_contract=self.good_link_contract(),
+        )
+        for name in ("__llvm_prf_cnts", "__llvm_prf_data", "__llvm_prf_names", "__llvm_prf_bits"):
+            section = f"Load command 3\ncmd LC_SEGMENT_64\nsegname __DATA\nSection\n  sectname {name}\n   segname __DATA\n"
+            with self.subTest(name=name), self.assertRaisesRegex(PgsoError, "retains an LLVM profile section"):
+                validate_candidate_metadata(
+                    dataclasses.replace(metadata, load_commands=metadata.load_commands + section),
+                    expected_minos="13.0", expected_contract=self.good_link_contract(),
+                )
+
+    def test_a_profile_runtime_is_found_by_its_dependency_row(self) -> None:
+        metadata = self.good_candidate_metadata()
+        # The binary's own path on the first line is no dependency.
+        rows = metadata.dependencies.split("\n", 1)[1]
+        validate_candidate_metadata(
+            dataclasses.replace(metadata, dependencies="/tmp/libclang_rt.profile_dir/fx:\n" + rows),
+            expected_minos="13.0", expected_contract=self.good_link_contract(),
+        )
+        with self.assertRaisesRegex(PgsoError, "profile runtime dependency"):
+            validate_candidate_metadata(
+                dataclasses.replace(
+                    metadata,
+                    dependencies=metadata.dependencies + "\n\t/usr/local/lib/libclang_rt.profile_osx.dylib (compatibility version 1.0.0, current version 1.0.0)",
+                ),
+                expected_minos="13.0", expected_contract=self.good_link_contract(),
+            )
+        # Only a library's file name counts, not a folder above it.
+        validate_candidate_metadata(
+            dataclasses.replace(
+                metadata,
+                dependencies=metadata.dependencies + "\n\t/opt/libclang_rt.profile_dir/libfoo.dylib (compatibility version 1.0.0, current version 1.0.0)",
+            ),
+            expected_minos="13.0", expected_contract=self.good_link_contract(),
+        )
+
     def test_candidate_metadata_rejects_wrong_architecture_or_minos(self) -> None:
         cases = (
             ("architecture", "x86_64", "architecture"),
@@ -1821,7 +2191,7 @@ sys.stderr.write('optimizer warning')""",
         cases = (
             (
                 "dependencies",
-                "/tmp/libclang_rt.profile_osx.dylib",
+                "fx:\n\t@rpath/libclang_rt.profile_osx.dylib (compatibility version 1.0.0, current version 1.0.0)\n",
                 "profile runtime dependency",
             ),
             (

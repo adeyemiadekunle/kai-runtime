@@ -15,9 +15,9 @@ const start_ms: u64 = 1_000_000;
 const tick_ms: u64 = 1_000;
 /// A wait never passes 30 s, so a deadline is always within this many ticks.
 const max_wait_ticks: u32 = 120;
-/// A resend hands its status line back within a few seconds; a module that
-/// still holds it after this many ticks never will.
-const max_handoff_ticks: u32 = 10;
+/// How long a send stays silent on the wire before its next model step: a
+/// minute, as on a slow link, well past fx's old two-second hand-off.
+const silent_send_ticks: u32 = 60;
 /// A wait for a sign-in resends after three minutes, so its resend is always
 /// within this many ticks.
 const max_poll_ticks: u32 = 400;
@@ -26,6 +26,7 @@ const Op = struct {
     op: []const u8,
     @"resume": bool = false,
     continues: bool = false,
+    crashes: u8 = 0,
     budgeted: bool = false,
     name: []const u8 = "",
     kind: []const u8 = "",
@@ -50,7 +51,6 @@ const StateOut = struct {
     phase: []const u8,
     need: ?[]const u8,
     attempt: u16,
-    deaths: u8,
     clean: bool,
     flowing: bool,
     streak: u8,
@@ -110,18 +110,16 @@ const Lab = struct {
         return merged;
     }
 
-    /// Ticks once a second until the module clears a resend's status line.
-    fn handOff(lab: *Lab) recovery.Plan {
+    /// Ticks once a second while a send is silent on the wire, keeping the
+    /// last status the module shows.
+    fn silent(lab: *Lab) recovery.Plan {
         var merged: recovery.Plan = .{};
-        for (0..max_handoff_ticks) |_| {
+        for (0..silent_send_ticks) |_| {
             lab.now_ms += tick_ms;
             const plan = lab.step(.tick);
             if (plan.save) |save| merged.save = save;
             if (plan.send) |send| merged.send = send;
-            if (plan.status) |status| {
-                merged.status = status;
-                if (status.kind == .clear) return merged;
-            }
+            if (plan.status) |status| merged.status = status;
         }
         return merged;
     }
@@ -132,7 +130,6 @@ fn stateOut(state: *const recovery.State) StateOut {
         .phase = @tagName(state.phase),
         .need = if (state.need) |need| @tagName(need) else null,
         .attempt = state.attempt,
-        .deaths = state.abrupt_deaths,
         .clean = state.flags.clean_exit,
         .flowing = state.flowing,
         .streak = state.streak,
@@ -197,7 +194,12 @@ fn run(lab: *Lab, op: Op, result: *Result) void {
     } else if (is(op.op, "start")) {
         const resume_from = if (op.@"resume") lab.disk else null;
         const budget: ?u64 = if (op.budgeted) lab_budget_ms else null;
-        result.plan = planOut(lab.step(.{ .start = .{ .resume_from = resume_from, .continues = op.continues, .retry_budget_ms = budget } }));
+        result.plan = planOut(lab.step(.{ .start = .{
+            .resume_from = resume_from,
+            .continues = op.continues,
+            .crashes = op.crashes,
+            .retry_budget_ms = budget,
+        } }));
     } else if (is(op.op, "event")) {
         const event = eventNamed(op.name) orelse {
             result.@"error" = "unknown event";
@@ -214,8 +216,8 @@ fn run(lab: *Lab, op: Op, result: *Result) void {
         result.plan = planOut(lab.wait());
     } else if (is(op.op, "poll")) {
         result.plan = planOut(lab.poll());
-    } else if (is(op.op, "handoff")) {
-        result.plan = planOut(lab.handOff());
+    } else if (is(op.op, "silent")) {
+        result.plan = planOut(lab.silent());
     } else if (is(op.op, "abandon")) {
         // fx ends a request nobody can answer on its own error. That host
         // keeps no record, so nothing is left to resume.
