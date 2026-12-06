@@ -767,15 +767,21 @@ fn expectCutLaws(value: []const u8, budget: usize, valid_utf8: bool) !void {
 }
 
 test "trace cuts stay bounded and keep UTF-8 whole on fuzzed bytes" {
+    // Each value under no budget, a budget of 3 bytes (inside a multi-byte letter), and the most budget.
+    const tails: []const []const @import("fuzz_seed").Read = &.{ &.{}, &.{.{ .int = 3 }}, &.{.{ .int = 600 }} };
     try std.testing.fuzz({}, fuzzTraceCuts, .{
-        .corpus = &(@import("fuzz_seed").slices(.{
+        .corpus = &(@import("fuzz_seed").slicesThen(.{
             "",
             "plain text",
             "\xc3\xa9\xc3\xa9\xc3\xa9",
             "\xf0\x9f\x91\x8d\xf0\x9f\x91\x8d",
             "\x80\x80\xff\xc3",
-        }) ++ @import("fuzz_corpus").trace_cuts.*),
+        }, tails) ++ @import("fuzz_corpus").trace_cuts.*),
     });
+}
+
+test "every saved input of the trace_cuts fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").trace_cuts);
 }
 
 fn fuzzTraceCuts(_: void, smith: *std.testing.Smith) !void {
@@ -831,12 +837,23 @@ test "records from many threads keep both rings bounded and in order" {
     defer std.testing.allocator.free(kept_buf);
     var done = std.atomic.Value(bool).init(false);
     var errors = std.atomic.Value(u32).init(0);
-    const reader = try std.Thread.spawn(.{}, Reader.run, .{ &done, &errors, kept_buf });
     var threads: [thread_count]std.Thread = undefined;
-    for (&threads, 0..) |*thread, index| thread.* = try std.Thread.spawn(.{}, Worker.run, .{ index, big });
-    for (threads) |thread| thread.join();
-    done.store(true, .release);
-    reader.join();
+    // Every thread joins once when this block ends, so a failing assertion
+    // below cannot join one twice. The reader's defer runs after the workers'
+    // because it is registered first, and it sets `done` before it joins.
+    {
+        const reader = try std.Thread.spawn(.{}, Reader.run, .{ &done, &errors, kept_buf });
+        defer {
+            done.store(true, .release);
+            reader.join();
+        }
+        var started: usize = 0;
+        defer for (threads[0..started]) |thread| thread.join();
+        for (&threads, 0..) |*thread, index| {
+            thread.* = try std.Thread.spawn(.{}, Worker.run, .{ index, big });
+            started += 1;
+        }
+    }
 
     try std.testing.expectEqual(@as(u32, 0), errors.load(.monotonic));
     const stats = lifetimeStats();

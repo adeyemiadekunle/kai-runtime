@@ -1,4 +1,5 @@
 const std = @import("std");
+const display_width = @import("../../shared/display_width.zig");
 const shared_theme = @import("../../shared/theme.zig");
 const languages = @import("code_highlight_languages.zig");
 
@@ -159,12 +160,14 @@ pub fn highlight(
                     styled_word = true;
                 }
             } else if (!after_separator and (profile.keywords.len > 0 or profile.literals.len > 0)) {
-                const token_hash = languages.packedWordHash(token);
-                if (inPackedList(token, token_hash, profile.keywords, profile.keyword_case)) {
+                if (inPackedList(token, profile.keywords, profile.keyword_case)) {
                     try appendStyled(alloc, &styled, palette.keyword_style, token, base);
                     styled_word = true;
-                } else if (inPackedList(token, token_hash, profile.literals, profile.keyword_case)) {
-                    try appendStyled(alloc, &styled, palette.number_style, token, base);
+                } else if (inPackedList(token, profile.literals, profile.keyword_case)) {
+                    try appendStyled(alloc, &styled, palette.constant_style, token, base);
+                    styled_word = true;
+                } else if (codeWordStyle(palette, source, token, end)) |style| {
+                    try appendStyled(alloc, &styled, style, token, base);
                     styled_word = true;
                 }
             }
@@ -178,12 +181,41 @@ pub fn highlight(
             index = end;
             continue;
         }
+        if (!profile.command_words and palette.punctuation_style.len != 0 and isPunctuation(byte)) {
+            try appendStyled(alloc, &styled, palette.punctuation_style, source[index .. index + 1], base);
+            index += 1;
+            continue;
+        }
         try styled.append(alloc, byte);
         if (!std.ascii.isWhitespace(byte)) command_position = false;
         index += 1;
     }
 
     return styled.toOwnedSlice(alloc);
+}
+
+/// The color for a code word that is neither keyword nor literal: a call
+/// (`name(`) takes the code function color, a PascalCase name the type
+/// color. Null when the theme leaves that color empty, as the builtins do.
+fn codeWordStyle(palette: Palette, source: []const u8, token: []const u8, end: usize) ?[]const u8 {
+    if (end < source.len and source[end] == '(' and palette.code_function_style.len != 0) return palette.code_function_style;
+    if (palette.type_style.len != 0 and isPascalCase(token)) return palette.type_style;
+    return null;
+}
+
+fn isPascalCase(token: []const u8) bool {
+    if (token.len < 2 or !std.ascii.isUpper(token[0])) return false;
+    for (token[1..]) |byte| {
+        if (std.ascii.isLower(byte)) return true;
+    }
+    return false;
+}
+
+fn isPunctuation(byte: u8) bool {
+    return switch (byte) {
+        '(', ')', '{', '}', '[', ']', ',', ';', '.', ':' => true,
+        else => false,
+    };
 }
 
 /// Control keywords after which the next word is again a command.
@@ -300,7 +332,7 @@ pub fn highlightDiff(
     return styled.toOwnedSlice(alloc);
 }
 
-fn blockCommentEnd(source: []const u8, index: usize, block_comment: ?languages.BlockComment) ?usize {
+fn blockCommentEnd(source: []const u8, index: usize, block_comment: ?*const languages.BlockComment) ?usize {
     const comment = block_comment orelse return null;
     if (!std.mem.startsWith(u8, source[index..], comment.start)) return null;
     const content_start = index + comment.start.len;
@@ -308,8 +340,13 @@ fn blockCommentEnd(source: []const u8, index: usize, block_comment: ?languages.B
     return close_start + comment.end.len;
 }
 
-fn lineCommentEnd(source: []const u8, index: usize, prefixes: []const []const u8) ?usize {
-    for (prefixes) |prefix| {
+fn lineCommentEnd(source: []const u8, index: usize, prefixes: []const u8) ?usize {
+    var offset: usize = 0;
+    while (offset < prefixes.len) {
+        const len = prefixes[offset];
+        offset += 1;
+        const prefix = prefixes[offset..][0..len];
+        offset += len;
         if (std.mem.startsWith(u8, source[index..], prefix)) return lineEnd(source, index);
     }
     return null;
@@ -429,16 +466,14 @@ fn inList(token: []const u8, options: []const []const u8, keyword_case: language
     return false;
 }
 
-fn inPackedList(token: []const u8, target_hash: u32, options: []const u8, keyword_case: languages.KeywordCase) bool {
+fn inPackedList(token: []const u8, options: []const u8, keyword_case: languages.KeywordCase) bool {
     var offset: usize = 0;
     while (offset < options.len) {
-        const hash = std.mem.readInt(u32, options[offset..][0..@sizeOf(u32)], .little);
-        offset += @sizeOf(u32);
         const len = options[offset];
         offset += 1;
         const end = offset + len;
-        const option = options[offset..end];
-        if (hash == target_hash) {
+        if (len == token.len) {
+            const option = options[offset..end];
             const matches = switch (keyword_case) {
                 .sensitive => std.mem.eql(u8, token, option),
                 .ascii_insensitive => std.ascii.eqlIgnoreCase(token, option),
@@ -450,31 +485,25 @@ fn inPackedList(token: []const u8, target_hash: u32, options: []const u8, keywor
     return false;
 }
 
-fn ansiSequenceEnd(text: []const u8, start: usize) usize {
-    if (start + 2 > text.len or text[start] != 0x1b or text[start + 1] != '[') return start;
-    var index = start + 2;
-    while (index < text.len) : (index += 1) {
-        if (text[index] >= '@' and text[index] <= '~') return index + 1;
-    }
-    return start;
-}
-
 fn stripAnsi(alloc: std.mem.Allocator, text: []const u8) ![]u8 {
     var plain: std.ArrayList(u8) = .empty;
     errdefer plain.deinit(alloc);
     var index: usize = 0;
     while (index < text.len) {
         if (text[index] == 0x1b) {
-            const end = ansiSequenceEnd(text, index);
-            if (end > index) {
-                index = end;
-                continue;
-            }
+            index = display_width.ansiSequenceEnd(text, index);
+            continue;
         }
         try plain.append(alloc, text[index]);
         index += 1;
     }
     return plain.toOwnedSlice(alloc);
+}
+
+test "stripAnsi drops a charset designation with its final byte" {
+    const plain = try stripAnsi(std.testing.allocator, "A\x1b(B\x1b[mC");
+    defer std.testing.allocator.free(plain);
+    try std.testing.expectEqualStrings("AC", plain);
 }
 
 fn count(text: []const u8, needle: []const u8) usize {
@@ -836,4 +865,30 @@ test "split slots let themes color commands variables and operators apart" {
     try std.testing.expect(std.mem.find(u8, styled, "\x1b[38;5;201mecho\x1b[39m") != null);
     try std.testing.expect(std.mem.find(u8, styled, "\x1b[38;5;202m$HOME\x1b[39m") != null);
     try std.testing.expect(std.mem.find(u8, styled, "\x1b[38;5;203m|\x1b[39m") != null);
+}
+
+test "themes color calls, types, literals, and punctuation in code when they set those slots" {
+    const alloc = std.testing.allocator;
+    var theme = shared_theme.fx_dark;
+    theme.syntax.code_function_style = "<fn>";
+    theme.syntax.type_style = "<type>";
+    theme.syntax.constant_style = "<const>";
+    theme.syntax.punctuation_style = "<p>";
+    shared_theme.activate(theme);
+    defer shared_theme.activate(shared_theme.fx_dark);
+
+    const styled = try highlight(alloc, "let c: Config = load(true);", languages.resolve("ts").?, .dark, null);
+    defer alloc.free(styled);
+    try std.testing.expect(std.mem.find(u8, styled, "<type>Config") != null);
+    try std.testing.expect(std.mem.find(u8, styled, "<fn>load") != null);
+    try std.testing.expect(std.mem.find(u8, styled, "<const>true") != null);
+    try std.testing.expect(std.mem.find(u8, styled, "<p>;") != null);
+}
+
+test "builtin themes leave calls, types, and punctuation in code plain" {
+    const alloc = std.testing.allocator;
+    shared_theme.activate(shared_theme.fx_dark);
+    const styled = try highlight(alloc, "let c: Config = load(1);", languages.resolve("ts").?, .dark, null);
+    defer alloc.free(styled);
+    try std.testing.expect(std.mem.find(u8, styled, "Config = load(") != null);
 }

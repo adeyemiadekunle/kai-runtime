@@ -9,6 +9,8 @@ const types = @import("../../shared/types.zig");
 const image_provider = @import("image_provider.zig");
 const tool_contracts = @import("tool_contracts.zig");
 const vision_contracts = @import("vision_contracts.zig");
+const testing_allocator = @import("../../shared/testing_allocator.zig");
+const text_utils = @import("../../shared/text_utils.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -33,12 +35,15 @@ pub const Config = struct {
     credential_source: ?types.CredentialSource = null,
     gateway_team: ?[]const u8,
     session_id: ?[]const u8 = null,
+    agent_trace: ?agent_stream_provider.AgentTrace = null,
     retry_count: usize,
     cancel_flag: ?*std.atomic.Value(bool),
     trace_ctx: debug_trace.TraceContext,
     output_limit: context_limits.Resolved,
     /// The model that reads the images.
     model: []const u8 = image_provider.default_model,
+    /// The provider JSON parse tree lives here and is freed before each batch returns.
+    scratch_allocator: Allocator = std.heap.c_allocator,
 };
 
 pub fn execute(
@@ -298,6 +303,7 @@ fn runBatchAttempt(
             .credential_source = config.credential_source,
             .gateway_team = config.gateway_team,
             .session_id = config.session_id,
+            .agent_trace = config.agent_trace,
             .model = config.model,
             .retry_count = config.retry_count,
             .cancel_flag = cancel_flag,
@@ -357,8 +363,9 @@ fn runBatchAttempt(
             .configured_bytes = output_limit_bytes,
         } };
     }
-    const parsed = vision_contracts.parse_vision_provider_result(
+    const parsed = vision_contracts.parse_vision_provider_result_with_scratch(
         alloc,
+        config.scratch_allocator,
         provider_result.text,
         output_limit_bytes,
     ) catch |err| switch (err) {
@@ -403,16 +410,27 @@ fn buildUserPrompt(
     focus: []const u8,
     image_ids: []const usize,
     images: []const types.ImageAttachment,
-) ![]u8 {
+) Allocator.Error![]u8 {
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
-    try out.writer.writeAll("Focus:\n");
-    try out.writer.writeAll(focus);
-    try out.writer.writeAll("\n\nRequested images:\n");
-    for (image_ids, images) |image_id, image| {
-        try out.writer.print("- image_id={d} media_type={s}\n", .{ image_id, image.media_type });
-    }
+    writeUserPrompt(&out.writer, focus, image_ids, images) catch |err| switch (err) {
+        error.WriteFailed => return error.OutOfMemory,
+    };
     return out.toOwnedSlice();
+}
+
+fn writeUserPrompt(
+    writer: *std.Io.Writer,
+    focus: []const u8,
+    image_ids: []const usize,
+    images: []const types.ImageAttachment,
+) std.Io.Writer.Error!void {
+    try writer.writeAll("Focus:\n");
+    try writer.writeAll(focus);
+    try writer.writeAll("\n\nRequested images:\n");
+    for (image_ids, images) |image_id, image| {
+        try writer.print("- image_id={d} media_type={s}\n", .{ image_id, image.media_type });
+    }
 }
 
 fn providerRecordsAuthorizedForBatch(
@@ -509,6 +527,45 @@ fn modeledProviderCallCount(attempt: BatchAttempt) usize {
     return if (attempt.retryable()) 2 else 1;
 }
 
+test "provider JSON parse tree stays out of the turn arena" {
+    const reply = "{\"images\":[{\"image_id\":1,\"status\":\"ok\",\"summary\":\"s\",\"visible_text\":[],\"details\":[],\"pad\":[" ++ text_utils.repeat("0,", 4096) ++ "0]}]}";
+    const Fake = struct {
+        reply: []const u8,
+
+        fn stream(raw: ?*anyopaque, _: Allocator, request: agent_stream_provider.ModelRequest) !agent_stream_provider.Result {
+            const self: *const @This() = @ptrCast(@alignCast(raw.?));
+            try request.admission.admit();
+            return .{ .completed = .{ .completion = .{ .content = self.reply } } };
+        }
+    };
+    var fake: Fake = .{ .reply = reply };
+    var cancel: std.atomic.Value(bool) = .init(false);
+    var usage: types.ToolUsage = .{};
+    var turn: testing_allocator.TurnArena = .init();
+    defer turn.deinit();
+    const attempt = try runBatchAttempt(
+        turn.allocator(),
+        "describe the image",
+        "{}",
+        &.{},
+        &.{1},
+        &cancel,
+        &usage,
+        .{
+            .stream_provider = .{ .context = &fake, .stream_fn = Fake.stream },
+            .api_key = "test-key",
+            .gateway_team = null,
+            .retry_count = 0,
+            .cancel_flag = &cancel,
+            .trace_ctx = .{},
+            .output_limit = .{ .value = .{ .bytes = 20 * 1024 }, .source = .compiled_default },
+            .scratch_allocator = std.testing.allocator,
+        },
+    );
+    try std.testing.expect(attempt == .invalid_response);
+    try std.testing.expect(turn.requested_bytes < reply.len + 4096);
+}
+
 test "executor retry transitions preserve every terminal category" {
     var no_records: [0]vision_contracts.VisionImageResult = .{};
     const parsed: BatchAttempt = .{ .parsed = .{ .images = &no_records } };
@@ -600,4 +657,23 @@ test "Vision total failures have status detail while mixed success remains succe
     };
     try std.testing.expect(hasSuccess(&mixed_success_records));
     try std.testing.expect(totalFailureStatusDetail(&mixed_success_records) == null);
+}
+
+test "FXC-2296: buildUserPrompt allocation sweep returns OutOfMemory and never WriteFailed" {
+    const Sweep = struct {
+        fn run(alloc: Allocator) !void {
+            const ids = [_]usize{ 1, 2 };
+            const imgs = [_]types.ImageAttachment{
+                .{ .path = @constCast("a.png"), .media_type = @constCast("image/png") },
+                .{ .path = @constCast("b.jpg"), .media_type = @constCast("image/jpeg") },
+            };
+            const prompt = buildUserPrompt(alloc, "inspect layout", &ids, &imgs) catch |err| {
+                try std.testing.expectEqual(error.OutOfMemory, err);
+                return err;
+            };
+            defer alloc.free(prompt);
+            try std.testing.expect(std.mem.find(u8, prompt, "image_id=2 media_type=image/jpeg") != null);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, Sweep.run, .{});
 }

@@ -29,7 +29,7 @@ publish=${3:-}
 export LIBFX_SCOPE=${LIBFX_SCOPE:-@kunemi-group}
 export LIBFX_NAME=${LIBFX_NAME:-kai}
 export LIBFX_REGISTRY=${LIBFX_REGISTRY:-https://npm.pkg.github.com}
-root=$(cd "$(dirname "$0")/.." && pwd)
+root=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
 export LIBFX_SOURCE_COMMIT=${LIBFX_SOURCE_COMMIT:-$(git -C "$root" rev-parse HEAD)}
 
 if [[ ! "$LIBFX_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+-kai\.[0-9]+(-dev\.[0-9A-Za-z.-]+)?$ ]]; then
@@ -49,10 +49,10 @@ for wasm in fx-core.wasm fx-term.wasm; do
 done
 
 mkdir -p "$out"
-out=$(cd "$out" && pwd)
+out=$(CDPATH='' cd -- "$out" && pwd)
 dist="$out/dist"
 rm -rf "$dist" "$out/native" "$out"/*.tgz "$out/packages.sha256"
-(cd "$root" && node sdk/scripts/package-libfx.mjs "$dist" "$addons"/libfx.*.node)
+(CDPATH='' cd -- "$root" && node sdk/scripts/package-libfx.mjs "$dist" "$addons"/libfx.*.node)
 
 npm pack "$dist/libfx" --ignore-scripts --pack-destination "$out" --json > "$out/pack.json"
 mkdir "$out/native"
@@ -89,7 +89,7 @@ for (const name of ["node.js", "engine.js", "durable.js", "fx-core.wasm", "fx-te
 }
 console.log(`validated ${main.name}@${main.version} and ${natives.length} platform packages`);
 EOF
-(cd "$out" && sha256sum ./*.tgz native/*.tgz > packages.sha256)
+(CDPATH='' cd -- "$out" && sha256sum ./*.tgz native/*.tgz > packages.sha256)
 
 # The archive installs as `libfx` beside this machine's platform package under
 # its @libfx/ name, as the aliases install it, and loads the native backend.
@@ -106,10 +106,10 @@ esac
 local_archive=$(ls "$out/native/"*"-$LIBFX_NAME-$local_name-$LIBFX_VERSION.tgz")
 main_archive=$(ls "$out/"*"-$LIBFX_NAME-$LIBFX_VERSION.tgz")
 printf '{"private":true,"type":"module"}\n' > "$smoke/package.json"
-(cd "$smoke" && npm install --ignore-scripts --no-audit --no-fund --omit=optional \
+(CDPATH='' cd -- "$smoke" && npm install --ignore-scripts --no-audit --no-fund --omit=optional \
   "libfx@file:$main_archive" "@libfx/libfx-$local_name@file:$local_archive" > /dev/null)
 # shellcheck disable=SC2016 # JavaScript, not shell
-(cd "$smoke" && node --input-type=module -e '
+(CDPATH='' cd -- "$smoke" && node --input-type=module -e '
   const { getBackendInfo } = await import("libfx");
   const info = await getBackendInfo();
   if (info.backend !== "native") throw new Error(`loaded ${JSON.stringify(info)}`);
